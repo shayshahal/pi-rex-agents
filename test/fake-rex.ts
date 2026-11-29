@@ -49,7 +49,7 @@ export class FakeRex implements RexPort {
 			if (s.record !== undefined) this.report(block, s.record, app);
 		}, s.after);
 	}
-	private appOf(argv: readonly string[]) { return argv.some((a) => /claude/i.test(a)) ? 'claude-code' : 'pi'; }
+	private appOf(_argv: readonly string[]) { return 'pi'; }
 
 	async json(args: readonly string[]): Promise<unknown> {
 		this.calls.push([...args]);

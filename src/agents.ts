@@ -1,32 +1,30 @@
-// Coding agents in their own Rex tabs: start, prompt, wait, read, interrupt, close.
+// Pi agents in their own Rex tabs: start, prompt, wait, read, interrupt, close.
 //
 // Rex has no idea what an agent is, so this module keeps its own list: each agent is a background tab
-// labelled `agent:<name>` in the caller's Rex session, plus a small record file (kind, session id) next
-// to it. An agent's lifecycle is the root Program Status record (OSC 7501) that Pi and Claude Code
-// report themselves; extra records (wf's round badge, id=wf) are ignored.
+// labelled `agent:<name>` in the caller's Rex session, plus a small record file (session id) next to
+// it. An agent's lifecycle is the root Program Status record (OSC 7501) Pi reports itself; extra
+// records (wf's round badge, id=wf) are ignored. Pi only: Shay does not want subagents to open other
+// harnesses (2026-11-29), so no other program can be started from here.
 //
 // Measured on Windows, 2026-11-29 (spike in the "rex subagents" Inbox thread):
-//   - Pi:     (none) → working → done; aborted → idle.
-//   - Claude: blocked/permission "trust this folder" in an untrusted folder → idle → working → done.
-//   - A prompt on the command line arrives intact for claude.exe and for Pi's node entry, but NOT
-//     through pi.CMD, where cmd expands %VARS%; so Pi is started through the running Pi's own entry.
-//   - A pasted (bracketed) multi-line follow-up arrives as typed, for both.
+//   - Pi: idle at startup without a prompt, then working → done; aborted → idle.
+//   - A prompt on the command line arrives intact for Pi's node entry, but NOT through pi.CMD, where
+//     cmd expands %VARS%; so Pi starts as `node <cli.js>`.
+//   - A pasted (bracketed) multi-line follow-up arrives as typed.
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import type { RexBlockEvent, RexPort, StatusRecord } from './rex-cli.ts';
-import { readAnswer, type AgentKind } from './transcripts.ts';
+import { readAnswer } from './transcripts.ts';
 
-export const AGENT_KINDS = ['pi', 'claude'] as const satisfies readonly AgentKind[];
 export const AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 export const TAB_PREFIX = 'agent:';
-/** The `app` each kind reports; a root record from another program is not the agent's. */
-export const AGENT_APP: Record<AgentKind, string> = { pi: 'pi', claude: 'claude-code' };
+/** The `app` Pi reports; a root record from another program is not the agent's. */
+export const AGENT_APP = 'pi';
 
 export type AgentRecord = {
 	readonly name: string;
-	readonly kind: AgentKind;
 	readonly sessionId: string;
 	readonly window: string;
 	readonly block: string;
@@ -47,13 +45,13 @@ export type Deps = {
 	readonly store: string;
 	/** The block this Pi runs in (REX_BLOCK); never closed or interrupted. */
 	readonly callerBlock: string | undefined;
-	/** How to start each kind on this machine. */
-	readonly launcher: (kind: AgentKind) => Launch;
+	/** How to start Pi on this machine. */
+	readonly launcher: () => Launch;
 	readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 	/** How often a wait re-reads the status, in case the event stream missed a change. */
 	readonly pollMs: number;
-	/** Where transcripts live, per kind; undefined uses each agent's default. */
-	readonly transcriptRoot?: (kind: AgentKind) => string | undefined;
+	/** Where Pi's transcripts live; undefined uses Pi's default. */
+	readonly transcriptRoot?: string;
 };
 
 export const defaultStore = () => join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'), 'rex-agents');
@@ -91,43 +89,36 @@ export function shimScript(shimFile: string, text: string): string | null {
 	return m ? join(dirname(shimFile), m[1]) : null;
 }
 
-/** How this machine starts each kind. Pi starts as `node <its cli.js>`, never through `pi.CMD`, whose
- * cmd parsing expands %VARS% in a prompt. The script comes from the `pi` on PATH, so an agent runs the
- * Pi installed now: the running Pi's own entry (process.argv[1]) is gone once Pi updates (seen
- * 2026-11-29: MODULE_NOT_FOUND for the old pnpm folder), so it is only the fallback. */
-export function machineLauncher(kind: AgentKind): Launch {
-	if (kind === 'pi') {
-		const shim = process.platform === 'win32' ? resolveOnPath('pi') : null;
-		const fromShim = shim && /\.cmd$/i.test(shim) ? shimScript(shim, readFileSync(shim, 'utf8')) : null;
-		const entry = [fromShim, process.argv[1]].find((f) => f && /cli\.(c|m)?js$/.test(f) && existsSync(f));
-		if (entry) return { argv: [process.execPath, entry], promptByArgv: true };
-		return { argv: ['pi'], promptByArgv: process.platform !== 'win32' };
-	}
-	if (process.platform !== 'win32') return { argv: ['claude'], promptByArgv: true };
-	const file = resolveOnPath('claude');
-	if (!file) throw new Error('claude is not on PATH');
-	return { argv: [file], promptByArgv: !['.cmd', '.bat'].includes(extname(file).toLowerCase()) };
+/** How this machine starts Pi: as `node <its cli.js>`, never through `pi.CMD`, whose cmd parsing
+ * expands %VARS% in a prompt. The script comes from the `pi` on PATH, so an agent runs the Pi installed
+ * now: the running Pi's own entry (process.argv[1]) is gone once Pi updates (seen 2026-11-29:
+ * MODULE_NOT_FOUND for the old pnpm folder), so it is only the fallback. */
+export function machineLauncher(): Launch {
+	const shim = process.platform === 'win32' ? resolveOnPath('pi') : null;
+	const fromShim = shim && /\.cmd$/i.test(shim) ? shimScript(shim, readFileSync(shim, 'utf8')) : null;
+	const entry = [fromShim, process.argv[1]].find((f) => f && /cli\.(c|m)?js$/.test(f) && existsSync(f));
+	if (entry) return { argv: [process.execPath, entry], promptByArgv: true };
+	return { argv: ['pi'], promptByArgv: process.platform !== 'win32' };
 }
 
 /** Pure: the command line that starts an agent. */
-export function agentArgv(kind: AgentKind, launch: Launch, o: { name: string; sessionId: string; model?: string; extraArgs?: readonly string[]; prompt?: string }): string[] {
+export function agentArgv(launch: Launch, o: { name: string; sessionId: string; model?: string; extraArgs?: readonly string[]; prompt?: string }): string[] {
 	const model = o.model ? ['--model', o.model] : [];
-	const named = kind === 'pi' ? ['--name', o.name] : [];
-	return [...launch.argv, '--session-id', o.sessionId, ...named, ...model, ...(o.extraArgs ?? []), ...(o.prompt !== undefined ? [o.prompt] : [])];
+	return [...launch.argv, '--session-id', o.sessionId, '--name', o.name, ...model, ...(o.extraArgs ?? []), ...(o.prompt !== undefined ? [o.prompt] : [])];
 }
 
 // ── status ──────────────────────────────────────────────────────────────────────────────────────
 
 /** Pure: the agent's lifecycle from its root Program Status record. */
-export function statusOf(kind: AgentKind, record: StatusRecord | null | undefined): AgentStatus {
-	if (!record || (record.app && record.app !== AGENT_APP[kind])) return { state: 'starting' };
+export function statusOf(record: StatusRecord | null | undefined): AgentStatus {
+	if (!record || (record.app && record.app !== AGENT_APP)) return { state: 'starting' };
 	const state = (['working', 'blocked', 'done', 'idle', 'error'] as const).find((s) => s === record.state);
 	if (!state) return { state: 'starting' };
 	return { state, ...(record.kind ? { kind: record.kind } : {}), ...(record.msg ? { message: record.msg } : {}) };
 }
 
 /** Pure: whether a wait is over. Without `until`, done/blocked/error settle at once, and idle only after
- * the agent was seen working (Claude passes through idle on its way to work). With `afterWorking`, no
+ * the agent was seen working (Pi is idle at startup, before its prompt arrives). With `afterWorking`, no
  * state counts until the agent was seen working, so a stale `done` from the last run is ignored. */
 export function isSettled(status: AgentStatus, seenWorking: boolean, o: { until?: readonly AgentState[]; afterWorking?: boolean } = {}): boolean {
 	if (status.state === 'exited') return true;
@@ -151,7 +142,7 @@ async function readRoot(deps: Deps, block: string): Promise<StatusRecord | null 
 export async function currentStatus(deps: Deps, agent: AgentRecord): Promise<AgentStatus> {
 	const root = await readRoot(deps, agent.block);
 	if (root === 'gone') return { state: 'exited' };
-	const status = statusOf(agent.kind, root);
+	const status = statusOf(root);
 	if (status.state !== 'starting') return status;
 	const proc = await deps.rex.json(['block', 'call', 'process', '-b', agent.block]).catch(() => null) as { child?: unknown; last_exit?: { exit_code?: number } | null } | null;
 	if (proc && !proc.child && proc.last_exit) return { state: 'exited', message: `exit code ${proc.last_exit.exit_code ?? '?'}` };
@@ -194,7 +185,7 @@ export async function waitForAgent(deps: Deps, agent: AgentRecord, o: WaitOption
 	const onEvent = (e: RexBlockEvent) => {
 		if (e.block !== agent.block) return;
 		if (e.name === 'child_exited' || e.name === 'block_closed') update({ state: 'exited' });
-		else if (e.name === 'program_status_changed' && e.recordId === '') update(statusOf(agent.kind, e.record));
+		else if (e.name === 'program_status_changed' && e.recordId === '') update(statusOf(e.record));
 	};
 	try {
 		await deps.rex.follow(agent.rexSession, onEvent, stop.signal);
@@ -290,10 +281,10 @@ export type Outcome = {
 };
 
 const ANSWER_LIMIT = 50_000;
-export const answerCountOf = (deps: Deps, agent: AgentRecord) => readAnswer(agent.kind, agent.sessionId, deps.transcriptRoot?.(agent.kind)).count;
+export const answerCountOf = (deps: Deps, agent: AgentRecord) => readAnswer(agent.sessionId, deps.transcriptRoot).count;
 
 export function answerOf(deps: Deps, agent: AgentRecord): { answer: string | null; transcript: string | null } {
-	const { answer, transcript } = readAnswer(agent.kind, agent.sessionId, deps.transcriptRoot?.(agent.kind));
+	const { answer, transcript } = readAnswer(agent.sessionId, deps.transcriptRoot);
 	if (answer && answer.length > ANSWER_LIMIT) return { answer: `[answer cut to its last ${ANSWER_LIMIT} characters; the full text is in ${transcript}]\n${answer.slice(-ANSWER_LIMIT)}`, transcript };
 	return { answer, transcript };
 }
@@ -303,7 +294,7 @@ function blockedNote(status: AgentStatus): string | undefined {
 	return `The agent is waiting on the user${status.message ? `: ${status.message}` : ''}. Ask the user to answer it in the agent's tab; do not answer it for them.`;
 }
 
-/** The agent can report done a moment before its transcript has the answer (seen with Claude while two
+/** An agent can report done a moment before its transcript has the answer (seen 2026-11-29 while two
  * agents ran), so the answer is read once the transcript holds more answers than before the prompt. */
 async function settledOutcome(deps: Deps, agent: AgentRecord, s: Settled & { seenWorking: boolean }, answersBefore: number, signal?: AbortSignal): Promise<Outcome> {
 	const withAnswer = s.seenWorking && (s.status.state === 'done' || s.status.state === 'idle' || s.status.state === 'exited');
@@ -349,7 +340,6 @@ export async function promptAgent(deps: Deps, agent: AgentRecord, text: string, 
 }
 
 export type StartOptions = {
-	readonly kind: AgentKind;
 	readonly name: string;
 	readonly cwd: string;
 	readonly prompt?: string;
@@ -364,15 +354,15 @@ export async function startAgent(deps: Deps, session: string, o: StartOptions, s
 	if (!AGENT_NAME.test(o.name)) throw new Error(`Agent names are lowercase letters, digits, - and _, starting with a letter, at most 32: ${o.name}`);
 	const windows = await sessionWindows(deps, session);
 	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`)) throw new Error(`A tab named ${TAB_PREFIX}${o.name} already exists in this Rex session; pick another name or close it.`);
-	const launch = deps.launcher(o.kind);
+	const launch = deps.launcher();
 	const byArgv = o.prompt !== undefined && promptFitsArgv(o.prompt, launch);
 	const sessionId = randomUUID();
-	const argv = agentArgv(o.kind, launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
+	const argv = agentArgv(launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
 	const created = await deps.rex.json(['window', 'new', `${TAB_PREFIX}${o.name}`, '-s', session, '-c', o.cwd, '--focus=false', '--json', '--', ...argv], signal) as { window_id?: string; block_ids?: string[] } | null;
 	const window = created?.window_id;
 	const block = created?.block_ids?.[0];
 	if (!window || !block) throw new Error(`rex window new returned no window or block: ${JSON.stringify(created)}`);
-	const agent: AgentRecord = { name: o.name, kind: o.kind, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString() };
+	const agent: AgentRecord = { name: o.name, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString() };
 	saveRecord(deps, agent);
 	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
 	if (byArgv) {

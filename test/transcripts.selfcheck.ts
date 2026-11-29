@@ -1,77 +1,48 @@
-// Answers read from Pi and Claude Code transcripts, in the shapes both wrote during the spike
-// (2026-11-29): Pi's one message per entry, Claude's one content block per entry.
+// Answers read from Pi transcripts, in the shape Pi wrote during the spike (2026-11-29): one message
+// per entry.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { answerCount, findTranscript, lastAnswer, readAnswer, transcriptRoot } from '../src/transcripts.ts';
+import { answers, findTranscript, readAnswer, transcriptRoot } from '../src/transcripts.ts';
 
 let passed = 0;
 function check(name: string, fn: () => void) { fn(); passed++; console.log(`  ok ${name}`); }
 const jsonl = (...entries: unknown[]) => entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
+const said = (role: string, ...content: unknown[]) => ({ type: 'message', message: { role, content } });
 
-check('Pi: the last assistant message with text, after tool calls; nothing before the first answer', () => {
+check('answers: each assistant message with text, oldest first; tool calls, results and thinking are not answers', () => {
 	const t = jsonl(
 		{ type: 'session', id: 'x' },
-		{ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'q' }] } },
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'first' }] } },
-		{ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'q2' }] } },
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', name: 'bash' }] } },
-		{ type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: 'tool output' }] } },
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hm' }, { type: 'text', text: 'final ' }, { type: 'text', text: 'answer' }] } },
+		said('user', { type: 'text', text: 'q' }),
+		said('assistant', { type: 'text', text: 'first' }),
+		said('user', { type: 'text', text: 'q2' }),
+		said('assistant', { type: 'toolCall', name: 'bash' }),
+		said('toolResult', { type: 'text', text: 'tool output' }),
+		said('assistant', { type: 'thinking', thinking: 'hm' }, { type: 'text', text: 'final ' }, { type: 'text', text: 'answer' }),
 	);
-	assert.equal(lastAnswer('pi', t), 'final \nanswer');
-	assert.equal(lastAnswer('pi', jsonl({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'q' }] } })), null);
+	assert.deepEqual(answers(t), ['first', 'final \nanswer']);
+	assert.deepEqual(answers(jsonl(said('user', { type: 'text', text: 'q' }))), []);
 });
 
-check('Claude: every text block of the last assistant message, joined; a half-written last line is skipped', () => {
-	const t = jsonl(
-		{ type: 'user', message: { role: 'user', content: 'q' } },
-		{ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'old' }] } },
-		{ type: 'assistant', message: { id: 'm2', content: [{ type: 'text', text: 'part one' }] } },
-		{ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', name: 'Read' }] } },
-		{ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'file' }] } },
-		{ type: 'assistant', message: { id: 'm3', content: [{ type: 'thinking', thinking: '…' }] } },
-		{ type: 'assistant', message: { id: 'm3', content: [{ type: 'text', text: 'the answer' }] } },
-		{ type: 'assistant', message: { id: 'm3', content: [{ type: 'text', text: 'and more' }] } },
-	) + '{"type":"assistant","message":{"id":"m4","content":[{"type":"te';
-	assert.equal(lastAnswer('claude', t), 'the answer\nand more');
-});
-
-check('answers are counted per answer: Pi per message, Claude per message id across its block entries', () => {
-	const pi = jsonl(
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'a' }] } },
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall' }] } },
-		{ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'b' }] } },
-	);
-	assert.equal(answerCount('pi', pi), 2);
-	const cl = jsonl(
-		{ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'a' }] } },
-		{ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'a2' }] } },
-		{ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use' }] } },
-		{ type: 'assistant', message: { id: 'm3', content: [{ type: 'text', text: 'b' }] } },
-	);
-	assert.equal(answerCount('claude', cl), 2);
+check('a half-written last line is skipped', () => {
+	assert.deepEqual(answers(jsonl(said('assistant', { type: 'text', text: 'done' })) + '{"type":"message","message":{"role":"assis'), ['done']);
 });
 
 const root = mkdtempSync(join(tmpdir(), 'transcripts '));
 try {
-	check('transcripts are found by session id in each agent\'s layout, and read', () => {
-		const pi = join(root, 'pi'); const cl = join(root, 'claude');
-		mkdirSync(join(pi, '--C--work-app--'), { recursive: true }); mkdirSync(join(cl, 'C--work-app'), { recursive: true });
-		writeFileSync(join(pi, '--C--work-app--', '2026-11-29T10-10-29-156Z_abc.jsonl'), jsonl({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'pi says' }] } }));
-		writeFileSync(join(pi, '--C--work-app--', '2026-11-29T10-10-29-156Z_abcd.jsonl'), '');
-		writeFileSync(join(cl, 'C--work-app', 'abc.jsonl'), jsonl({ type: 'assistant', message: { id: 'm', content: [{ type: 'text', text: 'claude says' }] } }));
-		assert.deepEqual(readAnswer('pi', 'abc', pi).answer, 'pi says');
-		assert.deepEqual(readAnswer('claude', 'abc', cl).answer, 'claude says');
-		assert.equal(findTranscript('pi', 'missing', pi), null);
-		assert.deepEqual(readAnswer('claude', 'x', join(root, 'nowhere')), { answer: null, transcript: null, count: 0 });
+	check('a transcript is found by session id in Pi\'s layout, and its last answer and count read', () => {
+		mkdirSync(join(root, '--C--work-app--'), { recursive: true });
+		writeFileSync(join(root, '--C--work-app--', '2026-11-29T10-10-29-156Z_abc.jsonl'), jsonl(said('assistant', { type: 'text', text: 'one' }), said('assistant', { type: 'text', text: 'pi says' })));
+		writeFileSync(join(root, '--C--work-app--', '2026-11-29T10-10-29-156Z_abcd.jsonl'), '');
+		assert.deepEqual(readAnswer('abc', root), { answer: 'pi says', transcript: join(root, '--C--work-app--', '2026-11-29T10-10-29-156Z_abc.jsonl'), count: 2 });
+		assert.equal(findTranscript('missing', root), null);
+		assert.deepEqual(readAnswer('x', join(root, 'nowhere')), { answer: null, transcript: null, count: 0 });
 	});
-	check('roots honour PI_CODING_AGENT_DIR and CLAUDE_CONFIG_DIR', () => {
-		assert.equal(transcriptRoot('pi', { PI_CODING_AGENT_DIR: join(root, 'a') }), join(root, 'a', 'sessions'));
-		assert.equal(transcriptRoot('claude', { CLAUDE_CONFIG_DIR: join(root, 'c') }), join(root, 'c', 'projects'));
+	check('the root honours PI_CODING_AGENT_DIR', () => {
+		assert.equal(transcriptRoot({ PI_CODING_AGENT_DIR: join(root, 'a') }), join(root, 'a', 'sessions'));
 	});
 } finally {
 	rmSync(root, { recursive: true, force: true });
 }
-console.log(`${passed} transcript checks green; files in the agents' layouts, not live agents`);
+console.log(`${passed} transcript checks green; files in Pi's layout, not live agents`);

@@ -1,10 +1,10 @@
-// Pi extension: the rex_agent tool. Starts Pi and Claude Code subagents in their own background Rex
+// Pi extension: the rex_agent tool. Starts Pi subagents (only Pi) in their own background Rex
 // tabs, so the user can watch each one live, and lets this Pi prompt them, wait on the status they
 // report, and read their answers from their transcripts. Registers nothing outside Rex.
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import {
-	AGENT_KINDS, abortableSleep, answerOf, callerSession, closeAgent, currentStatus, defaultStore, findAgent, interruptAgent,
+	abortableSleep, answerOf, callerSession, closeAgent, currentStatus, defaultStore, findAgent, interruptAgent,
 	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
 } from './src/agents.ts';
 import { rexCli } from './src/rex-cli.ts';
@@ -17,7 +17,7 @@ const STATES = ['working', 'blocked', 'done', 'idle', 'error', 'exited'] as cons
 const DEFAULT_TIMEOUT_S = 30 * 60;
 
 const describeStatus = (s: AgentStatus) => `${s.state}${s.kind ? ` (${s.kind})` : ''}${s.message ? `: ${s.message}` : ''}`;
-const describeAgent = (a: AgentRecord, s: AgentStatus) => `${a.name} [${a.kind}] tab agent:${a.name}: ${describeStatus(s)}`;
+const describeAgent = (a: AgentRecord, s: AgentStatus) => `${a.name} tab agent:${a.name}: ${describeStatus(s)}`;
 
 function formatOutcome(o: Outcome): string {
 	const lines = [describeAgent(o.agent, o.status)];
@@ -44,20 +44,19 @@ export default function rexAgents(pi: ExtensionAPI): void {
 		name: 'rex_agent',
 		label: 'Rex Agent',
 		description:
-			'Run Pi or Claude Code subagents in their own background Rex tabs (tab name agent:<name>), where the user can watch them live. ' +
+			'Run Pi subagents in their own background Rex tabs (tab name agent:<name>), where the user can watch them live. ' +
 			'start opens the tab and gives the first prompt; prompt sends a follow-up; wait waits for the agent to finish (done), stop (idle), or need the user (blocked); ' +
 			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it. ' +
 			'start and prompt wait by default and include the answer when the agent finishes. Focus never moves.',
-		promptSnippet: 'Start Pi or Claude Code subagents in visible Rex tabs, prompt them, wait for them, and read their answers',
+		promptSnippet: 'Start Pi subagents in visible Rex tabs, prompt them, wait for them, and read their answers',
 		promptGuidelines: [
 			'Use rex_agent only when the user asks for a subagent in Rex, a visible or separate agent tab, or a skill tells you to; it is not the default way to delegate.',
-			'A blocked agent is waiting on the user (a folder-trust or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
+			'A blocked agent is waiting on the user (a question or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
 			'Answers come from the agent\'s transcript. For long work, ask the agent to write its report to a file and read the file.',
 		],
 		parameters: Type.Object({
 			action: StringEnum(['start', 'prompt', 'wait', 'result', 'list', 'get', 'interrupt', 'close'] as const, { description: 'What to do' }),
 			name: Type.Optional(Type.String({ pattern: '^[a-z][a-z0-9_-]{0,31}$', description: 'Agent name; its tab is agent:<name>. Required except for list.' })),
-			kind: Type.Optional(StringEnum(AGENT_KINDS, { description: 'For start: pi (default) or claude' })),
 			prompt: Type.Optional(Type.String({ description: 'For start (optional first prompt) and prompt (required)' })),
 			cwd: Type.Optional(Type.String({ description: 'For start: working directory; defaults to this session\'s' })),
 			model: Type.Optional(Type.String({ description: 'For start: passed as --model' })),
@@ -89,7 +88,7 @@ export default function rexAgents(pi: ExtensionAPI): void {
 				case 'start': {
 					if (!params.name) throw new Error("'name' is required for start");
 					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Started agent:${params.name}; waiting for it…` }], details: {} });
-					const o = await startAgent(deps, s, { kind: params.kind ?? 'pi', name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs }, signal);
+					const o = await startAgent(deps, s, { name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs }, signal);
 					return text(formatOutcome(o), o);
 				}
 				case 'prompt': {
