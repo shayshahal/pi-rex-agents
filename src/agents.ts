@@ -1,0 +1,360 @@
+// Coding agents in their own Rex tabs: start, prompt, wait, read, interrupt, close.
+//
+// Rex has no idea what an agent is, so this module keeps its own list: each agent is a background tab
+// labelled `agent:<name>` in the caller's Rex session, plus a small record file (kind, session id) next
+// to it. An agent's lifecycle is the root Program Status record (OSC 7501) that Pi and Claude Code
+// report themselves; extra records (wf's round badge, id=wf) are ignored.
+//
+// Measured on Windows, 2026-11-29 (spike in the "rex subagents" Inbox thread):
+//   - Pi:     (none) → working → done; aborted → idle.
+//   - Claude: blocked/permission "trust this folder" in an untrusted folder → idle → working → done.
+//   - A prompt on the command line arrives intact for claude.exe and for Pi's node entry, but NOT
+//     through pi.CMD, where cmd expands %VARS%; so Pi is started through the running Pi's own entry.
+//   - A pasted (bracketed) multi-line follow-up arrives as typed, for both.
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, extname, join } from 'node:path';
+import type { RexBlockEvent, RexPort, StatusRecord } from './rex-cli.ts';
+import { readAnswer, type AgentKind } from './transcripts.ts';
+
+export const AGENT_KINDS = ['pi', 'claude'] as const satisfies readonly AgentKind[];
+export const AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+export const TAB_PREFIX = 'agent:';
+/** The `app` each kind reports; a root record from another program is not the agent's. */
+export const AGENT_APP: Record<AgentKind, string> = { pi: 'pi', claude: 'claude-code' };
+
+export type AgentRecord = {
+	readonly name: string;
+	readonly kind: AgentKind;
+	readonly sessionId: string;
+	readonly window: string;
+	readonly block: string;
+	readonly rexSession: string;
+	readonly cwd: string;
+	readonly startedAt: string;
+};
+
+export type AgentState = 'working' | 'blocked' | 'done' | 'idle' | 'error' | 'starting' | 'exited';
+export type AgentStatus = { readonly state: AgentState; readonly kind?: string; readonly message?: string };
+export type Settled = { readonly status: AgentStatus; readonly timedOut: boolean };
+
+export type Launch = { readonly argv: readonly string[]; readonly promptByArgv: boolean };
+
+export type Deps = {
+	readonly rex: RexPort;
+	/** Directory holding one record file per agent tab. */
+	readonly store: string;
+	/** The block this Pi runs in (REX_BLOCK); never closed or interrupted. */
+	readonly callerBlock: string | undefined;
+	/** How to start each kind on this machine. */
+	readonly launcher: (kind: AgentKind) => Launch;
+	readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+	/** How often a wait re-reads the status, in case the event stream missed a change. */
+	readonly pollMs: number;
+	/** Where transcripts live, per kind; undefined uses each agent's default. */
+	readonly transcriptRoot?: (kind: AgentKind) => string | undefined;
+};
+
+export const defaultStore = () => join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'), 'rex-agents');
+
+export const abortableSleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+	if (signal?.aborted) return reject(signal.reason);
+	const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+	const onAbort = () => { clearTimeout(t); reject(signal?.reason); };
+	signal?.addEventListener('abort', onAbort, { once: true });
+});
+
+// ── launching ───────────────────────────────────────────────────────────────────────────────────
+
+/** The first file `command` resolves to on PATH, with Windows' PATHEXT order; null when absent. */
+export function resolveOnPath(command: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | null {
+	const exts = platform === 'win32' ? ['', ...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)] : [''];
+	for (const dir of (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)) {
+		for (const ext of exts) {
+			const file = join(dir, command + ext);
+			// On Windows an extensionless file (a shell script for Git Bash) is not what CreateProcess runs.
+			if (platform === 'win32' && ext === '') continue;
+			if (existsSync(file)) return file;
+		}
+	}
+	return null;
+}
+
+/** Pure: a prompt can ride on the command line unless a batch shim would re-parse it, or it looks like a flag or @file. */
+export const promptFitsArgv = (prompt: string, launch: Launch) => launch.promptByArgv && !/^[-@]/.test(prompt);
+
+/** How this machine starts each kind. Pi starts through the running Pi's own entry, so it is the same version. */
+export function machineLauncher(kind: AgentKind): Launch {
+	if (kind === 'pi') {
+		const entry = process.argv[1];
+		if (entry && /cli\.(c|m)?js$/.test(entry)) return { argv: [process.execPath, entry], promptByArgv: true };
+		return { argv: ['pi'], promptByArgv: process.platform !== 'win32' };
+	}
+	if (process.platform !== 'win32') return { argv: ['claude'], promptByArgv: true };
+	const file = resolveOnPath('claude');
+	if (!file) throw new Error('claude is not on PATH');
+	return { argv: [file], promptByArgv: !['.cmd', '.bat'].includes(extname(file).toLowerCase()) };
+}
+
+/** Pure: the command line that starts an agent. */
+export function agentArgv(kind: AgentKind, launch: Launch, o: { name: string; sessionId: string; model?: string; extraArgs?: readonly string[]; prompt?: string }): string[] {
+	const model = o.model ? ['--model', o.model] : [];
+	const named = kind === 'pi' ? ['--name', o.name] : [];
+	return [...launch.argv, '--session-id', o.sessionId, ...named, ...model, ...(o.extraArgs ?? []), ...(o.prompt !== undefined ? [o.prompt] : [])];
+}
+
+// ── status ──────────────────────────────────────────────────────────────────────────────────────
+
+/** Pure: the agent's lifecycle from its root Program Status record. */
+export function statusOf(kind: AgentKind, record: StatusRecord | null | undefined): AgentStatus {
+	if (!record || (record.app && record.app !== AGENT_APP[kind])) return { state: 'starting' };
+	const state = (['working', 'blocked', 'done', 'idle', 'error'] as const).find((s) => s === record.state);
+	if (!state) return { state: 'starting' };
+	return { state, ...(record.kind ? { kind: record.kind } : {}), ...(record.msg ? { message: record.msg } : {}) };
+}
+
+/** Pure: whether a wait is over. Without `until`, done/blocked/error settle at once, and idle only after
+ * the agent was seen working (Claude passes through idle on its way to work). With `afterWorking`, no
+ * state counts until the agent was seen working, so a stale `done` from the last run is ignored. */
+export function isSettled(status: AgentStatus, seenWorking: boolean, o: { until?: readonly AgentState[]; afterWorking?: boolean } = {}): boolean {
+	if (status.state === 'exited') return true;
+	if (o.afterWorking && !seenWorking) return false;
+	if (o.until?.length) return o.until.includes(status.state);
+	return status.state === 'done' || status.state === 'blocked' || status.state === 'error' || (status.state === 'idle' && seenWorking);
+}
+
+async function readRoot(deps: Deps, block: string): Promise<StatusRecord | null | 'gone'> {
+	try {
+		const out = await deps.rex.json(['block', 'call', 'program_status', '-b', block]) as { records?: StatusRecord[] } | null;
+		return out?.records?.find((r) => r.id == null || r.id === '') ?? null;
+	} catch (e) {
+		if (/not found|no such|unknown block/i.test(String(e))) return 'gone';
+		throw e;
+	}
+}
+
+export async function currentStatus(deps: Deps, agent: AgentRecord): Promise<AgentStatus> {
+	const root = await readRoot(deps, agent.block);
+	return root === 'gone' ? { state: 'exited' } : statusOf(agent.kind, root);
+}
+
+/** Waits until the agent settles (see isSettled), it exits, or `timeoutMs` passes. Follows Rex's events
+ * for speed and re-reads the status every `pollMs`, so a change the stream missed is still seen. */
+export type WaitOptions = {
+	readonly until?: readonly AgentState[];
+	readonly afterWorking?: boolean;
+	readonly timeoutMs: number;
+	/** Give up early when the agent has not been seen working by then. */
+	readonly acceptMs?: number;
+	/** A done or error counts as having worked when this says the transcript holds a new answer: a
+	 * fast run can finish between two reads and leave no working state to see. Not a timestamp: Pi
+	 * re-reports done with a fresh time when its session is renamed. */
+	readonly answeredSince?: () => boolean;
+};
+
+export async function waitForAgent(deps: Deps, agent: AgentRecord, o: WaitOptions, signal?: AbortSignal): Promise<Settled & { seenWorking: boolean }> {
+	const stop = new AbortController();
+	const onAbort = () => stop.abort(signal?.reason);
+	signal?.addEventListener('abort', onAbort, { once: true });
+	let status: AgentStatus = { state: 'starting' };
+	let seenWorking = false;
+	let wake: () => void = () => {};
+	const update = (next: AgentStatus) => {
+		status = next;
+		if (next.state === 'working') seenWorking = true;
+		if (!seenWorking && (next.state === 'done' || next.state === 'error') && o.answeredSince?.()) seenWorking = true;
+		wake();
+	};
+	const onEvent = (e: RexBlockEvent) => {
+		if (e.block !== agent.block) return;
+		if (e.name === 'child_exited' || e.name === 'block_closed') update({ state: 'exited' });
+		else if (e.name === 'program_status_changed' && e.recordId === '') update(statusOf(agent.kind, e.record));
+	};
+	try {
+		await deps.rex.follow(agent.rexSession, onEvent, stop.signal);
+		const deadline = Date.now() + o.timeoutMs;
+		const acceptBy = o.acceptMs === undefined ? Infinity : Date.now() + o.acceptMs;
+		update(await currentStatus(deps, agent));
+		for (;;) {
+			// Armed before the checks, so an event that lands between them still wakes this wait.
+			const woke = new Promise<void>((resolve) => { wake = resolve; });
+			if (isSettled(status, seenWorking, o)) return { status, timedOut: false, seenWorking };
+			if (!seenWorking && Date.now() >= acceptBy) return { status, timedOut: true, seenWorking };
+			const left = (seenWorking ? deadline : Math.min(deadline, acceptBy)) - Date.now();
+			if (left <= 0) return { status, timedOut: true, seenWorking };
+			await Promise.race([woke, deps.sleep(Math.min(deps.pollMs, left), stop.signal)]);
+			if (signal?.aborted) throw signal.reason;
+			// A woken wait already has the event's status; a timed-out sleep re-reads it.
+			const polled = await currentStatus(deps, agent);
+			if (polled.state !== status.state || polled.state === 'exited') update(polled);
+		}
+	} finally {
+		wake = () => {};
+		signal?.removeEventListener('abort', onAbort);
+		stop.abort();
+	}
+}
+
+// ── the list of agents ──────────────────────────────────────────────────────────────────────────
+
+const recordFile = (deps: Deps, window: string) => join(deps.store, `${window.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
+
+function saveRecord(deps: Deps, agent: AgentRecord) {
+	mkdirSync(deps.store, { recursive: true });
+	writeFileSync(recordFile(deps, agent.window), JSON.stringify(agent, null, '\t'));
+}
+
+function loadRecords(deps: Deps): AgentRecord[] {
+	if (!existsSync(deps.store)) return [];
+	return readdirSync(deps.store).filter((f) => f.endsWith('.json')).flatMap((f) => {
+		try { return [JSON.parse(readFileSync(join(deps.store, f), 'utf8')) as AgentRecord]; }
+		catch { return []; /* a record being written by another Pi; it is read on the next call */ }
+	});
+}
+
+type RexWindow = { window_id: string; label?: string | null; focused_block_id?: string | null };
+
+async function sessionWindows(deps: Deps, session: string): Promise<RexWindow[]> {
+	const out = await deps.rex.json(['session', 'inspect', session, '--json']) as { windows?: RexWindow[] } | null;
+	return out?.windows ?? [];
+}
+
+/** The caller's Rex session. Windows sets REX_BLOCK but not REX_SESSION, so ask Rex when it is missing. */
+export async function callerSession(deps: Deps, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+	if (env.REX_SESSION) return env.REX_SESSION;
+	const who = await deps.rex.json(['whoami', '--json']) as { session_id?: string } | null;
+	if (!who?.session_id) throw new Error('Not inside a Rex session: rex whoami reports no session');
+	return who.session_id;
+}
+
+/** Agents in `session`: tabs labelled agent:<name> that have a record. Records of closed tabs are removed. */
+export async function listAgents(deps: Deps, session: string): Promise<AgentRecord[]> {
+	const windows = await sessionWindows(deps, session);
+	const live = new Map(windows.map((w) => [w.window_id, w]));
+	const agents: AgentRecord[] = [];
+	for (const record of loadRecords(deps)) {
+		if (record.rexSession !== session) continue;
+		const w = live.get(record.window);
+		if (!w) { rmSync(recordFile(deps, record.window), { force: true }); continue; }
+		if (w.label === `${TAB_PREFIX}${record.name}`) agents.push(record);
+	}
+	return agents;
+}
+
+export async function findAgent(deps: Deps, session: string, name: string): Promise<AgentRecord> {
+	const agent = (await listAgents(deps, session)).find((a) => a.name === name);
+	if (!agent) throw new Error(`No agent named ${name} in this Rex session. A renamed tab is no longer tracked.`);
+	return agent;
+}
+
+// ── actions ─────────────────────────────────────────────────────────────────────────────────────
+
+export type Outcome = {
+	readonly agent: AgentRecord;
+	readonly status: AgentStatus;
+	readonly timedOut?: boolean;
+	/** The agent's last answer, when it settled after working. */
+	readonly answer?: string | null;
+	readonly transcript?: string | null;
+	/** Something the parent should know: a prompt not sent, an agent waiting on the user. */
+	readonly note?: string;
+};
+
+const ANSWER_LIMIT = 50_000;
+export const answerCountOf = (deps: Deps, agent: AgentRecord) => readAnswer(agent.kind, agent.sessionId, deps.transcriptRoot?.(agent.kind)).count;
+
+export function answerOf(deps: Deps, agent: AgentRecord): { answer: string | null; transcript: string | null } {
+	const { answer, transcript } = readAnswer(agent.kind, agent.sessionId, deps.transcriptRoot?.(agent.kind));
+	if (answer && answer.length > ANSWER_LIMIT) return { answer: `[answer cut to its last ${ANSWER_LIMIT} characters; the full text is in ${transcript}]\n${answer.slice(-ANSWER_LIMIT)}`, transcript };
+	return { answer, transcript };
+}
+
+function blockedNote(status: AgentStatus): string | undefined {
+	if (status.state !== 'blocked') return undefined;
+	return `The agent is waiting on the user${status.message ? `: ${status.message}` : ''}. Ask the user to answer it in the agent's tab; do not answer it for them.`;
+}
+
+/** The agent can report done a moment before its transcript has the answer (seen with Claude while two
+ * agents ran), so the answer is read once the transcript holds more answers than before the prompt. */
+async function settledOutcome(deps: Deps, agent: AgentRecord, s: Settled & { seenWorking: boolean }, answersBefore: number, signal?: AbortSignal): Promise<Outcome> {
+	const withAnswer = s.seenWorking && (s.status.state === 'done' || s.status.state === 'idle' || s.status.state === 'exited');
+	const note = blockedNote(s.status);
+	if (!withAnswer) return { agent, status: s.status, timedOut: s.timedOut, ...(note ? { note } : {}) };
+	for (let waited = 0; answerCountOf(deps, agent) <= answersBefore && waited < ANSWER_GRACE_MS; waited += 100) await deps.sleep(100, signal);
+	const fresh = answerCountOf(deps, agent) > answersBefore;
+	return { agent, status: s.status, timedOut: s.timedOut, ...answerOf(deps, agent),
+		...(fresh ? {} : { note: 'Its transcript has no new answer for this prompt (it may have been interrupted); the answer shown is the previous one.' }) };
+}
+const ANSWER_GRACE_MS = 5000;
+
+const sanitizePaste = (text: string) => text.replace(/\r\n?/g, '\n').replace(/\x1b/g, '');
+
+/** Sends a follow-up prompt: a bracketed paste, then Enter. Refuses while the agent works or waits on the user. */
+export async function promptAgent(deps: Deps, agent: AgentRecord, text: string, o: { wait: boolean; timeoutMs: number; acceptMs?: number }, signal?: AbortSignal): Promise<Outcome> {
+	const before = await currentStatus(deps, agent);
+	if (before.state === 'working') throw new Error(`${agent.name} is still working; wait for it first.`);
+	if (before.state === 'blocked') throw new Error(`${agent.name} is waiting on the user${before.message ? ` (${before.message})` : ''}; it cannot take a prompt until that is answered in its tab.`);
+	if (before.state === 'exited') throw new Error(`${agent.name} has exited.`);
+	const answers = answerCountOf(deps, agent);
+	const accepted = waitForAgent(deps, agent, { answeredSince: () => answerCountOf(deps, agent) > answers, afterWorking: true, timeoutMs: o.wait ? o.timeoutMs : (o.acceptMs ?? 10_000), acceptMs: o.acceptMs ?? 10_000, until: o.wait ? undefined : ['working', 'blocked', 'done', 'idle', 'error'] }, signal);
+	await deps.rex.run(['send', '-b', agent.block], `\x1b[200~${sanitizePaste(text)}\x1b[201~`, signal);
+	await deps.sleep(300, signal); // a TUI that sees Enter inside the paste's burst can take it as a newline
+	await deps.rex.run(['send', '-b', agent.block], '\r', signal);
+	const s = await accepted;
+	if (!s.seenWorking && s.status.state !== 'exited') throw new Error(`${agent.name} did not start working within ${(o.acceptMs ?? 10_000) / 1000}s of the prompt (status: ${s.status.state}). Check its tab.`);
+	return o.wait ? settledOutcome(deps, agent, s, answers, signal) : { agent, status: s.status };
+}
+
+export type StartOptions = {
+	readonly kind: AgentKind;
+	readonly name: string;
+	readonly cwd: string;
+	readonly prompt?: string;
+	readonly model?: string;
+	readonly extraArgs?: readonly string[];
+	readonly wait: boolean;
+	readonly timeoutMs: number;
+};
+
+/** Opens a background tab `agent:<name>` running the agent, and gives it the prompt if there is one. */
+export async function startAgent(deps: Deps, session: string, o: StartOptions, signal?: AbortSignal): Promise<Outcome> {
+	if (!AGENT_NAME.test(o.name)) throw new Error(`Agent names are lowercase letters, digits, - and _, starting with a letter, at most 32: ${o.name}`);
+	const windows = await sessionWindows(deps, session);
+	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`)) throw new Error(`A tab named ${TAB_PREFIX}${o.name} already exists in this Rex session; pick another name or close it.`);
+	const launch = deps.launcher(o.kind);
+	const byArgv = o.prompt !== undefined && promptFitsArgv(o.prompt, launch);
+	const sessionId = randomUUID();
+	const argv = agentArgv(o.kind, launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
+	const created = await deps.rex.json(['window', 'new', `${TAB_PREFIX}${o.name}`, '-s', session, '-c', o.cwd, '--focus=false', '--json', '--', ...argv], signal) as { window_id?: string; block_ids?: string[] } | null;
+	const window = created?.window_id;
+	const block = created?.block_ids?.[0];
+	if (!window || !block) throw new Error(`rex window new returned no window or block: ${JSON.stringify(created)}`);
+	const agent: AgentRecord = { name: o.name, kind: o.kind, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString() };
+	saveRecord(deps, agent);
+	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
+	if (byArgv) {
+		if (!o.wait) return { agent, status: await currentStatus(deps, agent) };
+		const answered = () => answerCountOf(deps, agent) > 0; // a new session: any answer is this prompt's
+		return settledOutcome(deps, agent, await waitForAgent(deps, agent, { answeredSince: answered, timeoutMs: o.timeoutMs }, signal), 0, signal);
+	}
+	// The prompt goes in by paste once the agent's UI is up.
+	const ready = await waitForAgent(deps, agent, { until: ['idle', 'done', 'blocked', 'error'], timeoutMs: 60_000 }, signal);
+	if (ready.status.state !== 'idle' && ready.status.state !== 'done') {
+		return { agent, status: ready.status, timedOut: ready.timedOut, note: `The prompt was not sent: the agent is ${ready.status.state}${ready.status.message ? ` (${ready.status.message})` : ''}. ${ready.status.state === 'blocked' ? 'Once the user answers it in the tab, send the prompt with the prompt action.' : ''}`.trim() };
+	}
+	return promptAgent(deps, agent, o.prompt, { wait: o.wait, timeoutMs: o.timeoutMs }, signal);
+}
+
+/** Interrupts the agent's current run, as Escape does in its tab. */
+export async function interruptAgent(deps: Deps, agent: AgentRecord, signal?: AbortSignal): Promise<void> {
+	if (agent.block === deps.callerBlock) throw new Error('Refusing to interrupt the pane this Pi runs in.');
+	await deps.rex.run(['send-key', '-b', agent.block, 'escape'], undefined, signal);
+}
+
+/** Closes the agent's tab, ending the agent. Its transcript stays on disk. */
+export async function closeAgent(deps: Deps, agent: AgentRecord, signal?: AbortSignal): Promise<void> {
+	if (agent.block === deps.callerBlock) throw new Error('Refusing to close the pane this Pi runs in.');
+	await deps.rex.run(['window', 'close', agent.window, '-s', agent.rexSession], undefined, signal);
+	rmSync(recordFile(deps, agent.window), { force: true });
+}
