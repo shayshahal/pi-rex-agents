@@ -1,7 +1,7 @@
 {
   "name": "pi-rex-agents",
   "version": "0.1.0",
-  "description": "Pi tool rex_agent: start Pi and Claude Code subagents in their own Rex tabs, prompt them, wait on their reported status, and read their answers from their transcripts.",
+  "description": "Pi tool rex_agent: start Pi subagents in their own Rex tabs, prompt them, wait on their reported status, and read their answers from their transcripts.",
   "type": "module",
   "license": "MIT",
   "keywords": ["pi-package", "pi-extension", "rex", "subagents", "coding-agent"],
