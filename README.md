@@ -45,3 +45,7 @@ It registers nothing outside Rex (`REX_BLOCK` unset).
 npm run check                         # tsc + selfchecks against a fake Rex and real transcript files
 node scripts/live-check.ts [folder]   # inside Rex: two Pi agents in background tabs, both prompt paths, follow-ups, answers; closes both
 ```
+
+## Pane labels
+
+Every interactive Pi inside Rex labels its own pane `<project> · <Pi session name>`, for example `jeweleryx · Start Svelte Dev Server`. Rex's Activity sidebar titles each row with that label, with the Rex session's name under it. The project is the folder of the Git checkout Pi runs in. The label follows `/name` and automatic renames, and is cleared when Pi exits, so a shell left in the pane shows its folder again. Print mode (`pi -p`) never touches a pane.
