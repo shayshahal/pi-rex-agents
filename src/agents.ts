@@ -14,7 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, extname, join } from 'node:path';
+import { delimiter, dirname, extname, join } from 'node:path';
 import type { RexBlockEvent, RexPort, StatusRecord } from './rex-cli.ts';
 import { readAnswer, type AgentKind } from './transcripts.ts';
 
@@ -84,11 +84,23 @@ export function resolveOnPath(command: string, env: NodeJS.ProcessEnv = process.
 /** Pure: a prompt can ride on the command line unless a batch shim would re-parse it, or it looks like a flag or @file. */
 export const promptFitsArgv = (prompt: string, launch: Launch) => launch.promptByArgv && !/^[-@]/.test(prompt);
 
-/** How this machine starts each kind. Pi starts through the running Pi's own entry, so it is the same version. */
+/** Pure: the script a Windows node shim (`pi.CMD` from pnpm or npm) runs, from the shim's text; null when
+ * it is not one. Both write the script as "%~dp0\…\cli.js" (pnpm) or "%dp0%\…" (npm). */
+export function shimScript(shimFile: string, text: string): string | null {
+	const m = /"%~?dp0%?\\([^"]+\.(?:c|m)?js)"/i.exec(text);
+	return m ? join(dirname(shimFile), m[1]) : null;
+}
+
+/** How this machine starts each kind. Pi starts as `node <its cli.js>`, never through `pi.CMD`, whose
+ * cmd parsing expands %VARS% in a prompt. The script comes from the `pi` on PATH, so an agent runs the
+ * Pi installed now: the running Pi's own entry (process.argv[1]) is gone once Pi updates (seen
+ * 2026-11-29: MODULE_NOT_FOUND for the old pnpm folder), so it is only the fallback. */
 export function machineLauncher(kind: AgentKind): Launch {
 	if (kind === 'pi') {
-		const entry = process.argv[1];
-		if (entry && /cli\.(c|m)?js$/.test(entry)) return { argv: [process.execPath, entry], promptByArgv: true };
+		const shim = process.platform === 'win32' ? resolveOnPath('pi') : null;
+		const fromShim = shim && /\.cmd$/i.test(shim) ? shimScript(shim, readFileSync(shim, 'utf8')) : null;
+		const entry = [fromShim, process.argv[1]].find((f) => f && /cli\.(c|m)?js$/.test(f) && existsSync(f));
+		if (entry) return { argv: [process.execPath, entry], promptByArgv: true };
 		return { argv: ['pi'], promptByArgv: process.platform !== 'win32' };
 	}
 	if (process.platform !== 'win32') return { argv: ['claude'], promptByArgv: true };
@@ -134,9 +146,22 @@ async function readRoot(deps: Deps, block: string): Promise<StatusRecord | null 
 	}
 }
 
+/** The agent's status. Without a record of its own, the tab's process decides between still starting
+ * and exited: a failed agent leaves its tab open (Rex keeps a tab whose program failed) with no child. */
 export async function currentStatus(deps: Deps, agent: AgentRecord): Promise<AgentStatus> {
 	const root = await readRoot(deps, agent.block);
-	return root === 'gone' ? { state: 'exited' } : statusOf(agent.kind, root);
+	if (root === 'gone') return { state: 'exited' };
+	const status = statusOf(agent.kind, root);
+	if (status.state !== 'starting') return status;
+	const proc = await deps.rex.json(['block', 'call', 'process', '-b', agent.block]).catch(() => null) as { child?: unknown; last_exit?: { exit_code?: number } | null } | null;
+	if (proc && !proc.child && proc.last_exit) return { state: 'exited', message: `exit code ${proc.last_exit.exit_code ?? '?'}` };
+	return status;
+}
+
+/** The end of the agent's screen, for an agent that exited before answering: its error is there. */
+export async function screenTail(deps: Deps, agent: AgentRecord, lines = 15): Promise<string | null> {
+	const out = await deps.rex.run(['capture', '-b', agent.block, '--trim']).catch(() => null);
+	return out ? out.trimEnd().split(/\r?\n/).slice(-lines).join('\n') : null;
 }
 
 /** Waits until the agent settles (see isSettled), it exits, or `timeoutMs` passes. Follows Rex's events
@@ -279,6 +304,10 @@ function blockedNote(status: AgentStatus): string | undefined {
  * agents ran), so the answer is read once the transcript holds more answers than before the prompt. */
 async function settledOutcome(deps: Deps, agent: AgentRecord, s: Settled & { seenWorking: boolean }, answersBefore: number, signal?: AbortSignal): Promise<Outcome> {
 	const withAnswer = s.seenWorking && (s.status.state === 'done' || s.status.state === 'idle' || s.status.state === 'exited');
+	if (s.status.state === 'exited' && !s.seenWorking) {
+		const tail = await screenTail(deps, agent);
+		return { agent, status: s.status, timedOut: s.timedOut, note: `The agent exited before it answered.${tail ? ` The end of its tab:\n${tail}` : ''}` };
+	}
 	const note = blockedNote(s.status);
 	if (!withAnswer) return { agent, status: s.status, timedOut: s.timedOut, ...(note ? { note } : {}) };
 	for (let waited = 0; answerCountOf(deps, agent) <= answersBefore && waited < ANSWER_GRACE_MS; waited += 100) await deps.sleep(100, signal);

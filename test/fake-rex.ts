@@ -2,7 +2,9 @@
 // stream. Agents are scripted: `onCreate` runs when a tab opens, `onEnter` when Enter is sent to it.
 import type { RexBlockEvent, RexPort, StatusRecord } from '../src/rex-cli.ts';
 
-export type Step = { readonly after: number; readonly record?: Partial<StatusRecord> | null; readonly exit?: boolean; readonly run?: () => void };
+/** `exit` ends the tab; `fail` ends only its program, leaving the tab open with `screen` on it, as Rex
+ * does for a program that fails. `quiet` sends no event for it. */
+export type Step = { readonly after: number; readonly record?: Partial<StatusRecord> | null; readonly exit?: boolean; readonly fail?: { code: number; screen: string; quiet?: boolean }; readonly run?: () => void };
 export type Script = (block: string, argv: readonly string[]) => readonly Step[];
 
 export class FakeRex implements RexPort {
@@ -11,6 +13,8 @@ export class FakeRex implements RexPort {
 	readonly calls: string[][] = [];
 	readonly sends: { block: string; input: string }[] = [];
 	readonly keys: { block: string; keys: string[] }[] = [];
+	readonly exits = new Map<string, number>();
+	readonly screens = new Map<string, string>();
 	private readonly listeners = new Set<(e: RexBlockEvent) => void>();
 	private n = 0;
 	/** When true, status changes are not sent as events, so only polling sees them. */
@@ -32,6 +36,11 @@ export class FakeRex implements RexPort {
 			if (!this.status.has(block)) return; // closed meanwhile
 			s.run?.();
 			if (s.exit) { this.status.delete(block); this.emit({ block, name: 'child_exited' }); return; }
+			if (s.fail) {
+				this.status.set(block, null); this.exits.set(block, s.fail.code); this.screens.set(block, s.fail.screen);
+				if (!s.fail.quiet) this.emit({ block, name: 'child_exited' });
+				return;
+			}
 			if (s.record !== undefined) this.report(block, s.record, app);
 		}, s.after);
 	}
@@ -52,6 +61,11 @@ export class FakeRex implements RexPort {
 			this.play(block, this.onCreate(block, argv), this.appOf(argv));
 			return { window_id: id, block_ids: [block] };
 		}
+		if (a === 'block' && b === 'call' && c === 'process') {
+			const block = args[args.indexOf('-b') + 1];
+			if (this.exits.has(block)) return { last_exit: { exit_code: this.exits.get(block), error: 'exit status' } };
+			return { last_exit: null, child: { pid: 1, name: 'node.exe' } };
+		}
 		if (a === 'block' && b === 'call' && c === 'program_status') {
 			const block = args[args.indexOf('-b') + 1];
 			if (!this.status.has(block)) throw new Error(`rex block call failed (1): block ${block} not found`);
@@ -62,25 +76,26 @@ export class FakeRex implements RexPort {
 		throw new Error(`fake rex: unexpected json call ${args.join(' ')}`);
 	}
 
-	async run(args: readonly string[], input?: string): Promise<void> {
+	async run(args: readonly string[], input?: string): Promise<string> {
 		this.calls.push([...args]);
 		const block = args[args.indexOf('-b') + 1];
+		if (args[0] === 'capture') return this.screens.get(block) ?? '';
 		if (args[0] === 'send') {
 			this.sends.push({ block, input: input ?? '' });
 			if (input === '\r') {
 				const w = [...this.windows.values()].find((x) => x.block === block);
 				this.play(block, this.onEnter(block, w?.argv ?? []), this.appOf(w?.argv ?? []));
 			}
-			return;
+			return '';
 		}
-		if (args[0] === 'send-key') { this.keys.push({ block, keys: args.slice(3) }); return; }
+		if (args[0] === 'send-key') { this.keys.push({ block, keys: args.slice(3) }); return ''; }
 		if (args[0] === 'window' && args[1] === 'close') {
 			const w = this.windows.get(args[2]);
 			if (!w) throw new Error('window not found');
 			this.windows.delete(args[2]);
 			this.status.delete(w.block);
 			this.emit({ block: w.block, name: 'block_closed' });
-			return;
+			return '';
 		}
 		throw new Error(`fake rex: unexpected run call ${args.join(' ')}`);
 	}

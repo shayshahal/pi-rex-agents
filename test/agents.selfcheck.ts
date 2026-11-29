@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	abortableSleep, agentArgv, closeAgent, findAgent, interruptAgent, isSettled, listAgents, promptAgent, promptFitsArgv, resolveOnPath,
-	startAgent, statusOf, waitForAgent, type Deps, type Launch,
+	shimScript, startAgent, statusOf, waitForAgent, type Deps, type Launch,
 } from '../src/agents.ts';
 import type { AgentKind } from '../src/transcripts.ts';
 import { FakeRex } from './fake-rex.ts';
@@ -72,6 +72,22 @@ try {
 		const env = { PATH: [a, b].join(process.platform === 'win32' ? ';' : ':'), PATHEXT: '.COM;.EXE;.BAT;.CMD' };
 		assert.equal(resolveOnPath('claude', env, 'win32')?.toLowerCase(), join(a, 'claude.cmd').toLowerCase());
 		assert.equal(resolveOnPath('nope', env, 'win32'), null);
+	});
+
+	await check('the script behind a Windows node shim: pnpm (%~dp0) and npm (%dp0%) layouts', () => {
+		const pnpm = String.raw`@IF EXIST "%~dp0\node.exe" (` + '\r\n' + String.raw`  "%~dp0\node.exe"  "%~dp0\..\global\v11\1080c\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js" %*` + '\r\n)';
+		assert.equal(shimScript(join('C:', 'pnpm', 'bin', 'pi.CMD'), pnpm), join('C:', 'pnpm', 'bin', '..', 'global', 'v11', '1080c', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'));
+		const npm = String.raw`"%_prog%"  "%dp0%\node_modules\pi\dist\cli.js" %*`;
+		assert.equal(shimScript(join('C:', 'npm', 'pi.cmd'), npm), join('C:', 'npm', 'node_modules', 'pi', 'dist', 'cli.js'));
+		assert.equal(shimScript('C:/x/pi.cmd', '@echo off\r\necho hi'), null);
+	});
+
+	await check('start: an agent that fails to launch comes back exited with the end of its tab, even with no exit event', async () => {
+		const { rex, deps } = setup();
+		rex.onCreate = () => [{ after: 10, fail: { code: 1, quiet: true, screen: "node:internal/modules/cjs/loader:1607\n  throw err;\nError: Cannot find module 'C:\old\cli.js'\n  code: 'MODULE_NOT_FOUND'" } }];
+		const o = await startAgent(deps, rex.session, { ...base, kind: 'pi', name: 'broken', prompt: 'hi', timeoutMs: 2000 }, undefined);
+		assert.deepEqual([o.status.state, o.status.message, o.timedOut], ['exited', 'exit code 1', false]);
+		assert.match(o.note!, /exited before it answered[\s\S]*Cannot find module/);
 	});
 
 	await check('start: a background tab agent:<name> in the session and cwd; waits for done and returns the answer', async () => {
