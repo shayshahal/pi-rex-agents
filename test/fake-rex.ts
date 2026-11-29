@@ -1,0 +1,93 @@
+// A fake Rex for the selfchecks: windows, one block each, a root status record per block, and an event
+// stream. Agents are scripted: `onCreate` runs when a tab opens, `onEnter` when Enter is sent to it.
+import type { RexBlockEvent, RexPort, StatusRecord } from '../src/rex-cli.ts';
+
+export type Step = { readonly after: number; readonly record?: Partial<StatusRecord> | null; readonly exit?: boolean; readonly run?: () => void };
+export type Script = (block: string, argv: readonly string[]) => readonly Step[];
+
+export class FakeRex implements RexPort {
+	readonly windows = new Map<string, { label: string; block: string; argv: string[]; cwd: string }>();
+	readonly status = new Map<string, StatusRecord | null>();
+	readonly calls: string[][] = [];
+	readonly sends: { block: string; input: string }[] = [];
+	readonly keys: { block: string; keys: string[] }[] = [];
+	private readonly listeners = new Set<(e: RexBlockEvent) => void>();
+	private n = 0;
+	/** When true, status changes are not sent as events, so only polling sees them. */
+	dropEvents = false;
+	onCreate: Script = () => [];
+	onEnter: Script = () => [];
+
+	readonly session = 'session:test';
+
+	report(block: string, record: Partial<StatusRecord> | null, app = 'pi') {
+		const full = record === null ? null : { id: null, app, updated_at: new Date().toISOString(), ...record, state: record.state ?? 'idle' } as StatusRecord;
+		this.status.set(block, full);
+		if (!this.dropEvents) this.emit({ block, name: 'program_status_changed', recordId: '', record: full });
+	}
+	emit(e: RexBlockEvent) { for (const l of [...this.listeners]) l(e); }
+
+	private play(block: string, steps: readonly Step[], app: string) {
+		for (const s of steps) setTimeout(() => {
+			if (!this.status.has(block)) return; // closed meanwhile
+			s.run?.();
+			if (s.exit) { this.status.delete(block); this.emit({ block, name: 'child_exited' }); return; }
+			if (s.record !== undefined) this.report(block, s.record, app);
+		}, s.after);
+	}
+	private appOf(argv: readonly string[]) { return argv.some((a) => /claude/i.test(a)) ? 'claude-code' : 'pi'; }
+
+	async json(args: readonly string[]): Promise<unknown> {
+		this.calls.push([...args]);
+		const [a, b, c] = args;
+		if (a === 'whoami') return { session_id: this.session };
+		if (a === 'session' && b === 'inspect') return { windows: [...this.windows].map(([id, w]) => ({ window_id: id, label: w.label, focused_block_id: w.block })) };
+		if (a === 'window' && b === 'new') {
+			const id = `window:${++this.n}`;
+			const block = `block:${this.n}`;
+			const argv = args.slice(args.indexOf('--') + 1);
+			const cwd = args[args.indexOf('-c') + 1];
+			this.windows.set(id, { label: c, block, argv: [...argv], cwd });
+			this.status.set(block, null);
+			this.play(block, this.onCreate(block, argv), this.appOf(argv));
+			return { window_id: id, block_ids: [block] };
+		}
+		if (a === 'block' && b === 'call' && c === 'program_status') {
+			const block = args[args.indexOf('-b') + 1];
+			if (!this.status.has(block)) throw new Error(`rex block call failed (1): block ${block} not found`);
+			const root = this.status.get(block);
+			// wf's round badge rides along as a child record; it must never count as the agent's state.
+			return { records: [...(root ? [root] : []), { id: 'wf', state: 'blocked', kind: 'permission', app: 'wf' }] };
+		}
+		throw new Error(`fake rex: unexpected json call ${args.join(' ')}`);
+	}
+
+	async run(args: readonly string[], input?: string): Promise<void> {
+		this.calls.push([...args]);
+		const block = args[args.indexOf('-b') + 1];
+		if (args[0] === 'send') {
+			this.sends.push({ block, input: input ?? '' });
+			if (input === '\r') {
+				const w = [...this.windows.values()].find((x) => x.block === block);
+				this.play(block, this.onEnter(block, w?.argv ?? []), this.appOf(w?.argv ?? []));
+			}
+			return;
+		}
+		if (args[0] === 'send-key') { this.keys.push({ block, keys: args.slice(3) }); return; }
+		if (args[0] === 'window' && args[1] === 'close') {
+			const w = this.windows.get(args[2]);
+			if (!w) throw new Error('window not found');
+			this.windows.delete(args[2]);
+			this.status.delete(w.block);
+			this.emit({ block: w.block, name: 'block_closed' });
+			return;
+		}
+		throw new Error(`fake rex: unexpected run call ${args.join(' ')}`);
+	}
+
+	async follow(_session: string, onEvent: (e: RexBlockEvent) => void, signal: AbortSignal): Promise<void> {
+		this.listeners.add(onEvent);
+		signal.addEventListener('abort', () => this.listeners.delete(onEvent), { once: true });
+	}
+	get following() { return this.listeners.size; }
+}
