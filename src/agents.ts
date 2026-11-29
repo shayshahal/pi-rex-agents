@@ -240,9 +240,12 @@ function loadRecords(deps: Deps): AgentRecord[] {
 
 type RexWindow = { window_id: string; label?: string | null; focused_block_id?: string | null };
 
+/** The session's tabs. A session always holds at least the caller's own tab, so an answer with none is
+ * a bad answer, never "every agent closed": it throws rather than let listAgents drop every record. */
 async function sessionWindows(deps: Deps, session: string): Promise<RexWindow[]> {
 	const out = await deps.rex.json(['session', 'inspect', session, '--json']) as { windows?: RexWindow[] } | null;
-	return out?.windows ?? [];
+	if (!out?.windows?.length) throw new Error(`rex session inspect ${session} returned no tabs; try again`);
+	return out.windows;
 }
 
 /** The caller's Rex session. Windows sets REX_BLOCK but not REX_SESSION, so ask Rex when it is missing. */
@@ -326,10 +329,20 @@ export async function promptAgent(deps: Deps, agent: AgentRecord, text: string, 
 	if (before.state === 'blocked') throw new Error(`${agent.name} is waiting on the user${before.message ? ` (${before.message})` : ''}; it cannot take a prompt until that is answered in its tab.`);
 	if (before.state === 'exited') throw new Error(`${agent.name} has exited.`);
 	const answers = answerCountOf(deps, agent);
-	const accepted = waitForAgent(deps, agent, { answeredSince: () => answerCountOf(deps, agent) > answers, afterWorking: true, timeoutMs: o.wait ? o.timeoutMs : (o.acceptMs ?? 10_000), acceptMs: o.acceptMs ?? 10_000, until: o.wait ? undefined : ['working', 'blocked', 'done', 'idle', 'error'] }, signal);
-	await deps.rex.run(['send', '-b', agent.block], `\x1b[200~${sanitizePaste(text)}\x1b[201~`, signal);
-	await deps.sleep(300, signal); // a TUI that sees Enter inside the paste's burst can take it as a newline
-	await deps.rex.run(['send', '-b', agent.block], '\r', signal);
+	// The wait starts before the prompt is sent, so it cannot miss the agent starting to work; if sending
+	// fails, the wait (and its `rex events` process) is stopped here instead of running to its timeout.
+	const stopWait = new AbortController();
+	const waitSignal = signal ? AbortSignal.any([signal, stopWait.signal]) : stopWait.signal;
+	const accepted = waitForAgent(deps, agent, { answeredSince: () => answerCountOf(deps, agent) > answers, afterWorking: true, timeoutMs: o.wait ? o.timeoutMs : (o.acceptMs ?? 10_000), acceptMs: o.acceptMs ?? 10_000, until: o.wait ? undefined : ['working', 'blocked', 'done', 'idle', 'error'] }, waitSignal);
+	try {
+		await deps.rex.run(['send', '-b', agent.block], `\x1b[200~${sanitizePaste(text)}\x1b[201~`, signal);
+		await deps.sleep(300, signal); // a TUI that sees Enter inside the paste's burst can take it as a newline
+		await deps.rex.run(['send', '-b', agent.block], '\r', signal);
+	} catch (e) {
+		stopWait.abort(e);
+		await accepted.catch(() => { /* stopped by the failed send, which is the error to report */ });
+		throw e;
+	}
 	const s = await accepted;
 	if (!s.seenWorking && s.status.state !== 'exited') throw new Error(`${agent.name} did not start working within ${(o.acceptMs ?? 10_000) / 1000}s of the prompt (status: ${s.status.state}). Check its tab.`);
 	return o.wait ? settledOutcome(deps, agent, s, answers, signal) : { agent, status: s.status };
