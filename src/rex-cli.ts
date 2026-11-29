@@ -27,8 +27,8 @@ export type StatusRecord = {
 export type RexPort = {
 	/** Runs `rex <args>` and parses its JSON output. Rejects with Rex's own error text. */
 	json(args: readonly string[], signal?: AbortSignal): Promise<unknown>;
-	/** Runs `rex <args>` with `input` on stdin, for `rex send`. */
-	run(args: readonly string[], input?: string, signal?: AbortSignal): Promise<void>;
+	/** Runs `rex <args>` with `input` on stdin (for `rex send`) and returns its output as text. */
+	run(args: readonly string[], input?: string, signal?: AbortSignal): Promise<string>;
 	/** Follows one Rex session's block events until `signal` aborts. Resolves once `rex events` has started,
 	 * which can be before Rex delivers to it: callers re-read the status too. */
 	follow(session: string, onEvent: (event: RexBlockEvent) => void, signal: AbortSignal): Promise<void>;
@@ -72,8 +72,8 @@ export const rexCli: RexPort = {
 		const out = await exec([...args], undefined, signal);
 		return out.trim() ? JSON.parse(out) : null;
 	},
-	async run(args, input, signal) {
-		await exec([...args], input, signal);
+	run(args, input, signal) {
+		return exec([...args], input, signal);
 	},
 	follow(session, onEvent, signal) {
 		return new Promise((resolve, reject) => {
