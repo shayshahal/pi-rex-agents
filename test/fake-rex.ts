@@ -8,7 +8,8 @@ export type Step = { readonly after: number; readonly record?: Partial<StatusRec
 export type Script = (block: string, argv: readonly string[]) => readonly Step[];
 
 export class FakeRex implements RexPort {
-	readonly windows = new Map<string, { label: string; block: string; argv: string[]; cwd: string }>();
+	/** Starts with the caller's own tab: a real session always has it. */
+	readonly windows = new Map<string, { label: string; block: string; argv: string[]; cwd: string }>([['window:caller', { label: 'pi', block: 'block:caller', argv: ['pi'], cwd: 'C:/work/app' }]]);
 	readonly status = new Map<string, StatusRecord | null>();
 	readonly calls: string[][] = [];
 	readonly sends: { block: string; input: string }[] = [];
@@ -19,6 +20,10 @@ export class FakeRex implements RexPort {
 	private n = 0;
 	/** When true, status changes are not sent as events, so only polling sees them. */
 	dropEvents = false;
+	/** When true, `session inspect` answers with no tabs at all. */
+	inspectEmpty = false;
+	/** When set, `rex send` fails with this message. */
+	failSend: string | null = null;
 	onCreate: Script = () => [];
 	onEnter: Script = () => [];
 
@@ -50,7 +55,7 @@ export class FakeRex implements RexPort {
 		this.calls.push([...args]);
 		const [a, b, c] = args;
 		if (a === 'whoami') return { session_id: this.session };
-		if (a === 'session' && b === 'inspect') return { windows: [...this.windows].map(([id, w]) => ({ window_id: id, label: w.label, focused_block_id: w.block })) };
+		if (a === 'session' && b === 'inspect') return this.inspectEmpty ? { windows: [] } : { windows: [...this.windows].map(([id, w]) => ({ window_id: id, label: w.label, focused_block_id: w.block })) };
 		if (a === 'window' && b === 'new') {
 			const id = `window:${++this.n}`;
 			const block = `block:${this.n}`;
@@ -80,6 +85,7 @@ export class FakeRex implements RexPort {
 		this.calls.push([...args]);
 		const block = args[args.indexOf('-b') + 1];
 		if (args[0] === 'capture') return this.screens.get(block) ?? '';
+		if (args[0] === 'send' && this.failSend) throw new Error(this.failSend);
 		if (args[0] === 'send') {
 			this.sends.push({ block, input: input ?? '' });
 			if (input === '\r') {

@@ -208,6 +208,34 @@ try {
 		assert.equal(rex.following, 0);
 	});
 
+	await check('list: an answer with no tabs at all is an error, and every record is kept', async () => {
+		const { rex, deps, store } = setup();
+		await startAgent(deps, rex.session, { ...base, kind: 'pi', name: 'kept', wait: false }, undefined);
+		rex.inspectEmpty = true;
+		await assert.rejects(listAgents(deps, rex.session), /returned no tabs/);
+		assert.equal(readdirSync(store).length, 1);
+		rex.inspectEmpty = false;
+		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), ['kept']);
+	});
+
+	await check('prompt: a failed send reports the send error and stops the wait and its event stream at once', async () => {
+		const { rex, deps } = setup();
+		rex.onCreate = () => [{ after: 5, record: { state: 'idle' } }];
+		const { agent } = await startAgent(deps, rex.session, { ...base, kind: 'pi', name: 'sendfail', wait: false }, undefined);
+		await abortableSleep(20);
+		let unhandled: unknown = null;
+		const onUnhandled = (e: unknown) => { unhandled = e; };
+		process.on('unhandledRejection', onUnhandled);
+		rex.failSend = 'rex send failed (1): block not found';
+		const started = Date.now();
+		await assert.rejects(promptAgent(deps, agent, 'x', { wait: true, timeoutMs: 60_000 }), /rex send failed/);
+		assert.ok(Date.now() - started < 1000, 'returned at once, not at the wait timeout');
+		assert.equal(rex.following, 0, 'the event stream is closed');
+		await abortableSleep(50);
+		process.off('unhandledRejection', onUnhandled);
+		assert.equal(unhandled, null);
+	});
+
 	await check('list: names are unique per session; closed and renamed tabs drop out; close and interrupt guard the caller', async () => {
 		const { rex, deps, store } = setup();
 		const { agent: one } = await startAgent(deps, rex.session, { ...base, kind: 'pi', name: 'one', wait: false }, undefined);
