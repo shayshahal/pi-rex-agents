@@ -5,7 +5,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import {
 	abortableSleep, answerOf, callerSession, closeAgent, currentStatus, defaultStore, findAgent, interruptAgent,
-	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
+	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, watchAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
 } from './src/agents.ts';
 import { rexCli } from './src/rex-cli.ts';
 
@@ -15,6 +15,10 @@ const StringEnum = <const T extends readonly string[]>(values: T, o: { descripti
 
 const STATES = ['working', 'blocked', 'done', 'idle', 'error', 'exited'] as const;
 const DEFAULT_TIMEOUT_S = 30 * 60;
+const DEFAULT_WATCH_S = 6 * 60 * 60;
+/** A watch notice carries the start of the answer only, so a supervisor of many agents keeps a small
+ * context; the result action reads the rest. */
+const WATCH_ANSWER_LIMIT = 4000;
 
 const describeStatus = (s: AgentStatus) => `${s.state}${s.kind ? ` (${s.kind})` : ''}${s.message ? `: ${s.message}` : ''}`;
 const describeAgent = (a: AgentRecord, s: AgentStatus) => `${a.name} tab agent:${a.name}: ${describeStatus(s)}`;
@@ -27,18 +31,36 @@ function formatOutcome(o: Outcome): string {
 	return lines.join('\n');
 }
 
+/** The message a watch adds to this Pi's conversation when its agent settles; it starts a turn. */
+export function watchNotice(o: Outcome): string {
+	const cut = o.answer && o.answer.length > WATCH_ANSWER_LIMIT
+		? { ...o, answer: `${o.answer.slice(0, WATCH_ANSWER_LIMIT)}\n[cut: the rest is in its transcript; read it with rex_agent result]` } : o;
+	const head = o.timedOut
+		? `rex_agent watch: ${o.agent.name} has not finished yet; the watch gave up waiting. Watch it again, or check its tab.`
+		: `rex_agent watch: ${o.agent.name} has settled.`;
+	return `${head} (An automatic notice from a watch you set, not a message from the user.)\n${formatOutcome(cut)}`;
+}
+
 export default function rexAgents(pi: ExtensionAPI): void {
 	if (!process.env.REX_BLOCK) return; // only a Pi running inside Rex can open tabs next to itself
-	const deps: Deps = {
+	registerRexAgent(pi, {
 		rex: rexCli,
 		store: defaultStore(),
 		callerBlock: process.env.REX_BLOCK,
 		launcher: machineLauncher,
 		sleep: abortableSleep,
 		pollMs: 2000,
-	};
+	});
+}
+
+/** The rex_agent tool on any Rex (the selfchecks pass a fake one). */
+export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 'sendMessage'>, deps: Deps): void {
 	let session: Promise<string> | null = null;
 	const mySession = () => (session ??= callerSession(deps).catch((e) => { session = null; throw e; }));
+	// One watch per agent tab; a new watch of the same agent replaces the old one.
+	const watches = new Map<string, AbortController>();
+	const stopWatch = (window: string) => { watches.get(window)?.abort(); watches.delete(window); };
+	pi.on('session_shutdown', () => { for (const c of watches.values()) c.abort(); watches.clear(); });
 
 	pi.registerTool({
 		name: 'rex_agent',
@@ -47,15 +69,17 @@ export default function rexAgents(pi: ExtensionAPI): void {
 			'Run Pi subagents in their own background Rex tabs (tab name agent:<name>), where the user can watch them live. ' +
 			'start opens the tab and gives the first prompt; prompt sends a follow-up; wait waits for the agent to finish (done), stop (idle), or need the user (blocked); ' +
 			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it. ' +
-			'start and prompt wait by default and include the answer when the agent finishes. Focus never moves.',
+			'start and prompt wait by default and include the answer when the agent finishes. ' +
+			'watch returns at once and adds a message to this conversation (starting a turn) when the agent finishes, needs the user, or exits. Focus never moves.',
 		promptSnippet: 'Start Pi subagents in visible Rex tabs, prompt them, wait for them, and read their answers',
 		promptGuidelines: [
 			'Use rex_agent only when the user asks for a subagent in Rex, a visible or separate agent tab, or a skill tells you to; it is not the default way to delegate.',
 			'A blocked agent is waiting on the user (a question or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
 			'Answers come from the agent\'s transcript. For long work, ask the agent to write its report to a file and read the file.',
+			'To supervise several agents, start or prompt each with wait:false, then watch each, and end your turn: a notice wakes you as each one settles. Do not call wait in a loop.',
 		],
 		parameters: Type.Object({
-			action: StringEnum(['start', 'prompt', 'wait', 'result', 'list', 'get', 'interrupt', 'close'] as const, { description: 'What to do' }),
+			action: StringEnum(['start', 'prompt', 'wait', 'watch', 'result', 'list', 'get', 'interrupt', 'close'] as const, { description: 'What to do' }),
 			name: Type.Optional(Type.String({ pattern: '^[a-z][a-z0-9_-]{0,31}$', description: 'Agent name; its tab is agent:<name>. Required except for list.' })),
 			prompt: Type.Optional(Type.String({ description: 'For start (optional first prompt) and prompt (required)' })),
 			cwd: Type.Optional(Type.String({ description: 'For start: working directory; defaults to this session\'s' })),
@@ -63,11 +87,11 @@ export default function rexAgents(pi: ExtensionAPI): void {
 			args: Type.Optional(Type.Array(Type.String(), { description: 'For start: extra command-line arguments for the agent' })),
 			wait: Type.Optional(Type.Boolean({ description: 'For start and prompt: wait for the agent to settle (default true)' })),
 			until: Type.Optional(Type.Array(StringEnum(STATES), { description: 'For wait: states that end the wait; default done, blocked, error, or idle after working' })),
-			timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, description: `For start, prompt and wait: give up waiting after this long (default ${DEFAULT_TIMEOUT_S})` })),
+			timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, description: `For start, prompt and wait: give up waiting after this long (default ${DEFAULT_TIMEOUT_S}); for watch, default ${DEFAULT_WATCH_S}` })),
 		}),
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const s = await mySession();
-			const timeoutMs = (params.timeoutSeconds ?? DEFAULT_TIMEOUT_S) * 1000;
+			const timeoutMs = (params.timeoutSeconds ?? (params.action === 'watch' ? DEFAULT_WATCH_S : DEFAULT_TIMEOUT_S)) * 1000;
 			const wait = params.wait !== false;
 			const named = async () => {
 				if (!params.name) throw new Error(`'name' is required for ${params.action}`);
@@ -106,6 +130,20 @@ export default function rexAgents(pi: ExtensionAPI): void {
 					return text(formatOutcome({ agent: a, status: r.status, timedOut: r.timedOut, ...(done ? answerOf(deps, a) : {}),
 						...(r.status.state === 'blocked' ? { note: 'The agent is waiting on the user. Ask the user to answer it in the agent\'s tab.' } : {}) }), r);
 				}
+				case 'watch': {
+					const a = await named();
+					stopWatch(a.window);
+					const c = new AbortController();
+					watches.set(a.window, c);
+					const notify = (content: string, details: unknown) =>
+						pi.sendMessage({ customType: 'rex-agent-watch', content, display: true, details }, { triggerTurn: true, deliverAs: 'followUp' });
+					// Not awaited: the tool returns now and the notice arrives as its own message later.
+					void watchAgent(deps, a, { timeoutMs }, c.signal).then(
+						(o) => { if (watches.get(a.window) !== c) return; watches.delete(a.window); notify(watchNotice(o), o); },
+						(e) => { if (c.signal.aborted || watches.get(a.window) !== c) return; watches.delete(a.window); notify(`rex_agent watch: watching ${a.name} failed: ${e instanceof Error ? e.message : String(e)}`, {}); },
+					);
+					return text(`Watching ${a.name}. A notice will start a new turn when it finishes, needs the user, or exits (within ${Math.round(timeoutMs / 60000)} min). You can end your turn now.`);
+				}
 				case 'result': {
 					const a = await named();
 					const r = answerOf(deps, a);
@@ -118,6 +156,7 @@ export default function rexAgents(pi: ExtensionAPI): void {
 				}
 				case 'close': {
 					const a = await named();
+					stopWatch(a.window);
 					await closeAgent(deps, a, signal);
 					return text(`Closed agent:${a.name}. Its transcript stays on disk.`);
 				}

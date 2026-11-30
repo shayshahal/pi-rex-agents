@@ -13,12 +13,15 @@ The tool is opt-in: Pi uses it when you ask for a subagent in Rex, a visible age
 | `start` | Opens a background tab `agent:<name>` running Pi in this session's folder (or `cwd`), with an optional first `prompt`, `model` and extra `args`. Waits and returns the answer unless `wait: false`. |
 | `prompt` | Sends a follow-up (pasted, then Enter). Refused while the agent works or waits on you. |
 | `wait` | Waits until the agent is done, stopped (idle after working), or needs you (blocked), or exits. `until` narrows it. |
+| `watch` | Returns at once. When the agent's current run ends (done, stopped, needs you, or exits), a notice is added to this Pi's conversation and starts a turn, even if this Pi was idle. |
 | `result` | The agent's last answer. |
 | `list` / `get` | Agents in this Rex session and their status. |
 | `interrupt` | Presses Escape in the agent's tab. |
 | `close` | Closes the tab, ending the agent. Its transcript stays. |
 
 Waits time out after `timeoutSeconds` (default 30 minutes) and say so; the agent keeps running. An agent that exits before answering (it failed to start, say) ends the wait at once, with the end of its tab.
+
+**Supervising a team.** Start or prompt each agent with `wait: false`, `watch` each, and end the turn. Pi is woken by one notice per agent as each run ends, so it never sits in a `wait`. A notice holds the first 4,000 characters of the answer; `result` reads the rest. The run a watch reports is the one after the agent's last prompt: a `done` left from an earlier prompt doesn't count, and a run that finished before the watch began is reported at once. Watching an agent again replaces the earlier watch. `close` and Pi exiting cancel it. A watch gives up after `timeoutSeconds` (default 6 hours) and says so in its notice.
 
 **When an agent needs you** (a permission prompt, a question), the tool reports it as `blocked` with the agent's message and tells Pi to ask you to answer it in the agent's tab. It never answers for you.
 

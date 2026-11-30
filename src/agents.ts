@@ -31,6 +31,9 @@ export type AgentRecord = {
 	readonly rexSession: string;
 	readonly cwd: string;
 	readonly startedAt: string;
+	/** How many answers its transcript held when it was last prompted (0 at start), so a watch can tell
+	 * this prompt's answer from the previous one. Absent in records written before watch existed. */
+	readonly answersAtPrompt?: number;
 };
 
 export type AgentState = 'working' | 'blocked' | 'done' | 'idle' | 'error' | 'starting' | 'exited';
@@ -178,8 +181,10 @@ export async function waitForAgent(deps: Deps, agent: AgentRecord, o: WaitOption
 	let wake: () => void = () => {};
 	const update = (next: AgentStatus) => {
 		status = next;
-		if (next.state === 'working') seenWorking = true;
-		if (!seenWorking && (next.state === 'done' || next.state === 'error') && o.answeredSince?.()) seenWorking = true;
+		// Blocked counts as having worked: nothing prompts an agent that is already blocked (promptAgent
+		// refuses, and a watch of a blocked agent settles at once), so a blocked state is always this run's.
+		if (next.state === 'working' || next.state === 'blocked') seenWorking = true;
+		if (!seenWorking && (next.state === 'done' || next.state === 'error' || next.state === 'idle') && o.answeredSince?.()) seenWorking = true;
 		wake();
 	};
 	const onEvent = (e: RexBlockEvent) => {
@@ -320,6 +325,7 @@ export async function promptAgent(deps: Deps, agent: AgentRecord, text: string, 
 	if (before.state === 'blocked') throw new Error(`${agent.name} is waiting on the user${before.message ? ` (${before.message})` : ''}; it cannot take a prompt until that is answered in its tab.`);
 	if (before.state === 'exited') throw new Error(`${agent.name} has exited.`);
 	const answers = answerCountOf(deps, agent);
+	saveRecord(deps, { ...agent, answersAtPrompt: answers });
 	// The wait starts before the prompt is sent, so it cannot miss the agent starting to work; if sending
 	// fails, the wait (and its `rex events` process) is stopped here instead of running to its timeout.
 	const stopWait = new AbortController();
@@ -362,7 +368,7 @@ export async function startAgent(deps: Deps, session: string, o: StartOptions, s
 	const window = created?.window_id;
 	const block = created?.block_ids?.[0];
 	if (!window || !block) throw new Error(`rex window new returned no window or block: ${JSON.stringify(created)}`);
-	const agent: AgentRecord = { name: o.name, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString() };
+	const agent: AgentRecord = { name: o.name, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };
 	saveRecord(deps, agent);
 	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
 	if (byArgv) {
@@ -376,6 +382,17 @@ export async function startAgent(deps: Deps, session: string, o: StartOptions, s
 		return { agent, status: ready.status, timedOut: ready.timedOut, note: `The prompt was not sent: the agent is ${ready.status.state}${ready.status.message ? ` (${ready.status.message})` : ''}. ${ready.status.state === 'blocked' ? 'Once the user answers it in the tab, send the prompt with the prompt action.' : ''}`.trim() };
 	}
 	return promptAgent(deps, agent, o.prompt, { wait: o.wait, timeoutMs: o.timeoutMs }, signal);
+}
+
+/** Waits in the background for the agent's current run to end: done or idle with a new answer, blocked on
+ * the user, an error, or an exit. A done left over from an earlier prompt does not count: the run is the
+ * one after the agent's last prompt (`answersAtPrompt`), so a run that finished before the watch began
+ * settles at once, and one that has not started yet is waited for. */
+export async function watchAgent(deps: Deps, agent: AgentRecord, o: { timeoutMs: number }, signal?: AbortSignal): Promise<Outcome> {
+	const baseline = agent.answersAtPrompt ?? answerCountOf(deps, agent);
+	const answered = () => answerCountOf(deps, agent) > baseline;
+	const s = await waitForAgent(deps, agent, { afterWorking: true, answeredSince: answered, timeoutMs: o.timeoutMs }, signal);
+	return settledOutcome(deps, agent, s, baseline, signal);
 }
 
 /** Interrupts the agent's current run, as Escape does in its tab. */
