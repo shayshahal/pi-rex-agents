@@ -249,7 +249,7 @@ function loadRecords(deps: Deps): AgentRecord[] {
 	});
 }
 
-type RexLayer = { layer_id: string; kind?: string; blocks?: { block_id: string; label?: string | null }[] | null };
+type RexLayer = { layer_id: string; kind?: string; state?: string | null; blocks?: { block_id: string; label?: string | null }[] | null };
 type RexWindow = { window_id: string; label?: string | null; focused_block_id?: string | null; layers?: RexLayer[] | null };
 
 /** Pure: every block in the session's tabs, with the tab and layer it sits in. */
@@ -388,6 +388,8 @@ export type StartOptions = {
 	readonly timeoutMs: number;
 	/** 'tab' (default): a background tab. 'float': a minimized floating window in the caller's tab. */
 	readonly placement?: Placement;
+	/** Called once the agent's tab or float exists, before any wait. */
+	readonly onPlaced?: (agent: AgentRecord) => void;
 };
 
 /** Opens the agent in a background tab `agent:<name>`, or as a minimized float in the caller's tab, and
@@ -407,6 +409,7 @@ export async function startAgent(deps: Deps, session: string, o: StartOptions, s
 		: await openTab(deps, session, o.name, o.cwd, argv, signal);
 	const agent: AgentRecord = { name: o.name, sessionId, ...placed, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };
 	saveRecord(deps, agent);
+	o.onPlaced?.(agent);
 	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
 	if (byArgv) {
 		if (!o.wait) return { agent, status: await currentStatus(deps, agent) };
@@ -454,6 +457,32 @@ async function openFloat(deps: Deps, session: string, windows: readonly RexWindo
 	// Minimizing only hides it: a failure leaves the agent running in plain sight, so it is not fatal.
 	await deps.rex.json(['api', 'call', 'session.set_layer_state', JSON.stringify({ session_id: session, layer_id: layer, state: 'minimized' })], signal).catch(() => {});
 	return { window: caller.window, block, layer };
+}
+
+/** Pure: the float agents to minimize: still open (not minimized) and not the focused pane of their tab.
+ * Rex never minimizes a float that loses focus (measured 2026-11-30); it stays open over the tab, or
+ * goes behind a main pane that is itself a full-size float. */
+export function floatsToMinimize(windows: readonly RexWindow[], agents: readonly AgentRecord[]): AgentRecord[] {
+	const byWindow = new Map(windows.map((w) => [w.window_id, w]));
+	return agents.filter((a) => {
+		if (!a.layer) return false;
+		const w = byWindow.get(a.window);
+		const layer = w?.layers?.find((l) => l.layer_id === a.layer);
+		return Boolean(w && layer && layer.state !== 'minimized' && w.focused_block_id !== a.block);
+	});
+}
+
+/** Minimizes this session's float agents that lost focus. Returns how many float agents are left, so a
+ * caller can stop watching once there are none. */
+export async function minimizeUnfocusedFloats(deps: Deps, session: string, signal?: AbortSignal): Promise<{ minimized: string[]; floats: number }> {
+	const windows = await sessionWindows(deps, session);
+	const floats = agentsIn(deps, session, windows).filter((a) => a.layer);
+	const minimized: string[] = [];
+	for (const a of floatsToMinimize(windows, floats)) {
+		await deps.rex.json(['api', 'call', 'session.set_layer_state', JSON.stringify({ session_id: session, layer_id: a.layer, state: 'minimized' })], signal)
+			.then(() => minimized.push(a.name), () => { /* closed meanwhile; the next pass sees it gone */ });
+	}
+	return { minimized, floats: floats.length };
 }
 
 /** Interrupts the agent's current run, as Escape does in its tab. */

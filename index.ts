@@ -8,6 +8,7 @@ import {
 	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, watchAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
 } from './src/agents.ts';
 import { rexCli } from './src/rex-cli.ts';
+import { floatKeeper } from './src/float-keeper.ts';
 
 // A plain string enum ({ type: 'string', enum }), which every provider accepts, unlike anyOf/const.
 const StringEnum = <const T extends readonly string[]>(values: T, o: { description?: string } = {}) =>
@@ -60,7 +61,11 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 	// One watch per agent tab; a new watch of the same agent replaces the old one.
 	const watches = new Map<string, AbortController>();
 	const stopWatch = (window: string) => { watches.get(window)?.abort(); watches.delete(window); };
-	pi.on('session_shutdown', () => { for (const c of watches.values()) c.abort(); watches.clear(); });
+	// Float agents are minimized whenever focus leaves them. Checked once on this Pi's first rex_agent call
+	// (floats may be left from before a /reload), and after every float start.
+	const keeper = floatKeeper(deps, mySession);
+	let keeperChecked = false;
+	pi.on('session_shutdown', () => { for (const c of watches.values()) c.abort(); watches.clear(); keeper.stop(); });
 
 	pi.registerTool({
 		name: 'rex_agent',
@@ -92,6 +97,7 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 		}),
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const s = await mySession();
+			if (!keeperChecked) { keeperChecked = true; keeper.ensure(); }
 			const timeoutMs = (params.timeoutSeconds ?? (params.action === 'watch' ? DEFAULT_WATCH_S : DEFAULT_TIMEOUT_S)) * 1000;
 			const wait = params.wait !== false;
 			const named = async () => {
@@ -113,7 +119,8 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 				case 'start': {
 					if (!params.name) throw new Error("'name' is required for start");
 					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Started agent:${params.name}; waiting for it…` }], details: {} });
-					const o = await startAgent(deps, s, { name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs, placement: params.placement }, signal);
+					const o = await startAgent(deps, s, { name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs, placement: params.placement,
+						onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
 					return text(formatOutcome(o), o);
 				}
 				case 'prompt': {

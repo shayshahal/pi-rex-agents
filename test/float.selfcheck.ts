@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { abortableSleep, closeAgent, findAgent, interruptAgent, listAgents, promptAgent, startAgent, type Deps } from '../src/agents.ts';
+import { abortableSleep, closeAgent, findAgent, floatsToMinimize, interruptAgent, listAgents, promptAgent, startAgent, type AgentRecord, type Deps } from '../src/agents.ts';
+import { floatKeeper } from '../src/float-keeper.ts';
+import { parseRexEventLine } from '../src/rex-cli.ts';
 import { FakeRex } from './fake-rex.ts';
 
 let passed = 0;
@@ -85,6 +87,55 @@ try {
 		const { rex, deps } = setup('block:somewhere-else');
 		await assert.rejects(startAgent(deps, rex.session, { ...base, name: 'lost', wait: false }, undefined), /needs this Pi's own Rex tab/);
 		assert.equal(rex.floats.size, 0);
+	});
+	await check('a float to minimize is open and not the focused pane of its tab; tab agents never are', () => {
+		const a = (name: string, layer?: string): AgentRecord => ({ name, sessionId: name, window: 'window:1', block: `block:${name}`, rexSession: 's', cwd: '.', startedAt: '', ...(layer ? { layer } : {}) });
+		const windows = [{ window_id: 'window:1', focused_block_id: 'block:main', layers: [
+			{ layer_id: 'l:open', state: null, blocks: [{ block_id: 'block:open' }] },
+			{ layer_id: 'l:min', state: 'minimized', blocks: [{ block_id: 'block:min' }] },
+		] }];
+		assert.deepEqual(floatsToMinimize(windows, [a('open', 'l:open'), a('min', 'l:min'), a('tab')]).map((x) => x.name), ['open']);
+		assert.deepEqual(floatsToMinimize([{ ...windows[0], focused_block_id: 'block:open' }], [a('open', 'l:open')]), []);
+	});
+
+	await check('rex events: a session view change is read as one, with no block', () => {
+		const line = JSON.stringify({ type: 'session_event', payload: { session_id: 's', event: { type: 'session_view_changed', payload: { revision: 850 } } } });
+		assert.deepEqual(parseRexEventLine(line), { block: '', name: 'session_view_changed' });
+	});
+
+	await check('the keeper: an opened float stays open while focused, is minimized when focus leaves, and the keeper stops with the last float', async () => {
+		const { rex, deps } = setup();
+		const { agent } = await startAgent(deps, rex.session, { ...base, name: 'k', wait: false }, undefined);
+		const keeper = floatKeeper(deps, async () => rex.session, { debounceMs: 10 });
+		keeper.ensure();
+		await keeper.settled();
+		const f = rex.floats.get(agent.layer!)!;
+		assert.equal(f.state, 'minimized');
+		f.state = 'normal'; rex.focus('window:caller', agent.block); // the user clicks its chip
+		await abortableSleep(30); await keeper.settled();
+		assert.equal(f.state, 'normal', 'left open while the user is in it');
+		rex.focus('window:caller', 'block:caller'); // the user clicks back into the conversation
+		await abortableSleep(30); await keeper.settled();
+		assert.equal(f.state, 'minimized');
+		assert.equal(rex.following, 1, 'one event stream while a float exists');
+		await closeAgent(deps, agent);
+		rex.focus('window:caller', 'block:caller');
+		await abortableSleep(30); await keeper.settled();
+		assert.equal(rex.following, 0, 'the keeper stops once no float is left');
+	});
+
+	await check('the keeper started with no floats stops after one look; Pi exiting stops it', async () => {
+		const { rex, deps } = setup();
+		const keeper = floatKeeper(deps, async () => rex.session, { debounceMs: 10 });
+		keeper.ensure();
+		await abortableSleep(30); await keeper.settled();
+		assert.equal(rex.following, 0);
+		await startAgent(deps, rex.session, { ...base, name: 'z', wait: false }, undefined);
+		keeper.ensure();
+		await abortableSleep(30); await keeper.settled();
+		assert.equal(rex.following, 1);
+		keeper.stop();
+		assert.equal(rex.following, 0);
 	});
 } finally {
 	rmSync(root, { recursive: true, force: true });

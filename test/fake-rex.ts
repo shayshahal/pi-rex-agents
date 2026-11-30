@@ -12,6 +12,8 @@ export class FakeRex implements RexPort {
 	readonly windows = new Map<string, { label: string; block: string; argv: string[]; cwd: string }>([['window:caller', { label: 'pi', block: 'block:caller', argv: ['pi'], cwd: 'C:/work/app' }]]);
 	/** Floating layers: one block each, in a tab, created through session.new_layer. */
 	readonly floats = new Map<string, { window: string; block: string; label: string; argv: string[]; cwd: string; state: 'normal' | 'minimized'; focus: unknown }>();
+	/** The focused block per tab, when it isn't the tab's own block. */
+	readonly focused = new Map<string, string>();
 	readonly status = new Map<string, StatusRecord | null>();
 	readonly calls: string[][] = [];
 	readonly sends: { block: string; input: string }[] = [];
@@ -36,6 +38,8 @@ export class FakeRex implements RexPort {
 		this.status.set(block, full);
 		if (!this.dropEvents) this.emit({ block, name: 'program_status_changed', recordId: '', record: full });
 	}
+	/** What a click in the Rex app does: focus a block in its tab, which Rex announces as a view change. */
+	focus(window: string, block: string) { this.focused.set(window, block); this.emit({ block: '', name: 'session_view_changed' }); }
 	emit(e: RexBlockEvent) { for (const l of [...this.listeners]) l(e); }
 
 	private play(block: string, steps: readonly Step[], app: string) {
@@ -60,7 +64,7 @@ export class FakeRex implements RexPort {
 		if (a === 'session' && b === 'inspect') {
 			if (this.inspectEmpty) return { windows: [] };
 			return { windows: [...this.windows].map(([id, w]) => ({
-				window_id: id, label: w.label, focused_block_id: w.block,
+				window_id: id, label: w.label, focused_block_id: this.focused.get(id) ?? w.block,
 				layers: [
 					{ layer_id: `layer:tiled-${id}`, kind: 'tiled', blocks: [{ block_id: w.block, label: null }] },
 					...[...this.floats].filter(([, f]) => f.window === id).map(([lid, f]) => ({ layer_id: lid, kind: 'floating', state: f.state === 'minimized' ? 'minimized' : null, blocks: [{ block_id: f.block, label: f.label }] })),
@@ -79,7 +83,14 @@ export class FakeRex implements RexPort {
 				this.play(block, this.onCreate(block, spec.options.command), 'pi');
 				return { layer_id: layer, block_ids: [block], revision: this.n };
 			}
-			if (c === 'session.set_layer_state') { const f = this.floats.get(req.layer_id); if (!f) throw new Error('layer not found'); f.state = req.state; return { revision: 1 }; }
+			if (c === 'session.set_layer_state') {
+				const f = this.floats.get(req.layer_id);
+				if (!f) throw new Error('layer not found');
+				f.state = req.state;
+				if (req.focus) this.focused.set(f.window, f.block);
+				this.emit({ block: '', name: 'session_view_changed' });
+				return { revision: 1 };
+			}
 			if (c === 'session.close_layer') {
 				const f = this.floats.get(req.layer_id);
 				if (!f) throw new Error('layer not found');

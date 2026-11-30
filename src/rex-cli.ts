@@ -6,8 +6,10 @@ import { createInterface } from 'node:readline';
 
 /** One `rex events --json` line, reduced to what the agent layer reads. */
 export type RexBlockEvent = {
+	/** The block it came from; '' for `session_view_changed`, which is about the whole session. */
 	readonly block: string;
-	/** `program_status_changed`, `child_exited`, or `block_closed` (session event). */
+	/** `program_status_changed`, `child_exited`, `block_closed`, or `session_view_changed` (any layout or
+	 * focus change, measured 2026-11-30: focusing a pane sends one). */
 	readonly name: string;
 	/** For `program_status_changed`: the record id ('' is the root record) and the record. */
 	readonly recordId?: string;
@@ -29,7 +31,7 @@ export type RexPort = {
 	json(args: readonly string[], signal?: AbortSignal): Promise<unknown>;
 	/** Runs `rex <args>` with `input` on stdin (for `rex send`) and returns its output as text. */
 	run(args: readonly string[], input?: string, signal?: AbortSignal): Promise<string>;
-	/** Follows one Rex session's block events until `signal` aborts. Resolves once `rex events` has started,
+	/** Follows one Rex session's block events (and its view changes) until `signal` aborts. Resolves once `rex events` has started,
 	 * which can be before Rex delivers to it: callers re-read the status too. */
 	follow(session: string, onEvent: (event: RexBlockEvent) => void, signal: AbortSignal): Promise<void>;
 };
@@ -56,6 +58,7 @@ export function parseRexEventLine(line: string): RexBlockEvent | null {
 	const event = (raw as { type?: string; payload?: { event?: { type?: string; payload?: Record<string, unknown> } } })?.payload?.event;
 	if ((raw as { type?: string })?.type !== 'session_event' || !event?.payload) return null;
 	const p = event.payload;
+	if (event.type === 'session_view_changed') return { block: '', name: 'session_view_changed' };
 	const block = typeof p.block_id === 'string' ? p.block_id : null;
 	if (!block) return null;
 	if (event.type === 'block_closed') return { block, name: 'block_closed' };
