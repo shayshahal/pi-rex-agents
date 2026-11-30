@@ -10,6 +10,10 @@ export type Script = (block: string, argv: readonly string[]) => readonly Step[]
 export class FakeRex implements RexPort {
 	/** Starts with the caller's own tab: a real session always has it. */
 	readonly windows = new Map<string, { label: string; block: string; argv: string[]; cwd: string }>([['window:caller', { label: 'pi', block: 'block:caller', argv: ['pi'], cwd: 'C:/work/app' }]]);
+	/** Floating layers: one block each, in a tab, created through session.new_layer. */
+	readonly floats = new Map<string, { window: string; block: string; label: string; argv: string[]; cwd: string; state: 'normal' | 'minimized'; focus: unknown }>();
+	/** The focused block per tab, when it isn't the tab's own block. */
+	readonly focused = new Map<string, string>();
 	readonly status = new Map<string, StatusRecord | null>();
 	readonly calls: string[][] = [];
 	readonly sends: { block: string; input: string }[] = [];
@@ -34,6 +38,8 @@ export class FakeRex implements RexPort {
 		this.status.set(block, full);
 		if (!this.dropEvents) this.emit({ block, name: 'program_status_changed', recordId: '', record: full });
 	}
+	/** What a click in the Rex app does: focus a block in its tab, which Rex announces as a view change. */
+	focus(window: string, block: string) { this.focused.set(window, block); this.emit({ block: '', name: 'session_view_changed' }); }
 	emit(e: RexBlockEvent) { for (const l of [...this.listeners]) l(e); }
 
 	private play(block: string, steps: readonly Step[], app: string) {
@@ -55,7 +61,45 @@ export class FakeRex implements RexPort {
 		this.calls.push([...args]);
 		const [a, b, c] = args;
 		if (a === 'whoami') return { session_id: this.session };
-		if (a === 'session' && b === 'inspect') return this.inspectEmpty ? { windows: [] } : { windows: [...this.windows].map(([id, w]) => ({ window_id: id, label: w.label, focused_block_id: w.block })) };
+		if (a === 'session' && b === 'inspect') {
+			if (this.inspectEmpty) return { windows: [] };
+			return { windows: [...this.windows].map(([id, w]) => ({
+				window_id: id, label: w.label, focused_block_id: this.focused.get(id) ?? w.block,
+				layers: [
+					{ layer_id: `layer:tiled-${id}`, kind: 'tiled', blocks: [{ block_id: w.block, label: null }] },
+					...[...this.floats].filter(([, f]) => f.window === id).map(([lid, f]) => ({ layer_id: lid, kind: 'floating', state: f.state === 'minimized' ? 'minimized' : null, blocks: [{ block_id: f.block, label: f.label }] })),
+				],
+			})) };
+		}
+		if (a === 'api' && b === 'call') {
+			const req = JSON.parse(args[3]) as Record<string, any>;
+			if (c === 'session.new_layer') {
+				if (!this.windows.has(req.window_id)) throw new Error(`window ${req.window_id} not found`);
+				const block = `block:f${++this.n}`;
+				const layer = `layer:f${this.n}`;
+				const spec = req.layout.block;
+				this.floats.set(layer, { window: req.window_id, block, label: spec.label, argv: [...spec.options.command], cwd: spec.options.cwd, state: 'normal', focus: req.focus });
+				this.status.set(block, null);
+				this.play(block, this.onCreate(block, spec.options.command), 'pi');
+				return { layer_id: layer, block_ids: [block], revision: this.n };
+			}
+			if (c === 'session.set_layer_state') {
+				const f = this.floats.get(req.layer_id);
+				if (!f) throw new Error('layer not found');
+				f.state = req.state;
+				if (req.focus) this.focused.set(f.window, f.block);
+				this.emit({ block: '', name: 'session_view_changed' });
+				return { revision: 1 };
+			}
+			if (c === 'session.close_layer') {
+				const f = this.floats.get(req.layer_id);
+				if (!f) throw new Error('layer not found');
+				this.floats.delete(req.layer_id);
+				this.status.delete(f.block);
+				this.emit({ block: f.block, name: 'block_closed' });
+				return { revision: 1 };
+			}
+		}
 		if (a === 'window' && b === 'new') {
 			const id = `window:${++this.n}`;
 			const block = `block:${this.n}`;
@@ -89,7 +133,7 @@ export class FakeRex implements RexPort {
 		if (args[0] === 'send') {
 			this.sends.push({ block, input: input ?? '' });
 			if (input === '\r') {
-				const w = [...this.windows.values()].find((x) => x.block === block);
+				const w = [...this.windows.values(), ...this.floats.values()].find((x) => x.block === block);
 				this.play(block, this.onEnter(block, w?.argv ?? []), this.appOf(w?.argv ?? []));
 			}
 			return '';
