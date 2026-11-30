@@ -21,6 +21,8 @@ The tool is opt-in: Pi uses it when you ask for a subagent in Rex, a visible age
 
 Waits time out after `timeoutSeconds` (default 30 minutes) and say so; the agent keeps running. An agent that exits before answering (it failed to start, say) ends the wait at once, with the end of its tab.
 
+**Floating subagents.** `start` with `placement: "float"` opens the agent as a minimized floating window in this Pi's own tab, shown as a chip in the tab's corner, instead of a new tab. Focus stays where it was. Rex's Activity sidebar still gives it its own row (titled `<project> · <name>` once Pi labels its pane, and under *Blocked* when it needs you); it isn't indented under the main agent. Everything else (prompt, watch, close) works the same, and `close` removes only the float. Pi uses it only when you ask.
+
 **Supervising a team.** Start or prompt each agent with `wait: false`, `watch` each, and end the turn. Pi is woken by one notice per agent as each run ends, so it never sits in a `wait`. A notice holds the first 4,000 characters of the answer; `result` reads the rest. The run a watch reports is the one after the agent's last prompt: a `done` left from an earlier prompt doesn't count, and a run that finished before the watch began is reported at once. Watching an agent again replaces the earlier watch. `close` and Pi exiting cancel it. A watch gives up after `timeoutSeconds` (default 6 hours) and says so in its notice.
 
 **When an agent needs you** (a permission prompt, a question), the tool reports it as `blocked` with the agent's message and tells Pi to ask you to answer it in the agent's tab. It never answers for you.
@@ -46,7 +48,7 @@ It registers nothing outside Rex (`REX_BLOCK` unset).
 
 ```sh
 npm run check                         # tsc + selfchecks against a fake Rex and real transcript files
-node scripts/live-check.ts [folder]   # inside Rex: two Pi agents in background tabs, both prompt paths, follow-ups, answers; closes both
+node scripts/live-check.ts [--float] [folder]   # inside Rex: two Pi agents in background tabs (or floats), both prompt paths, follow-ups, answers; closes both
 ```
 
 ## Pane labels

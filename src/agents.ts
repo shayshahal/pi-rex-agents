@@ -11,6 +11,12 @@
 //   - A prompt on the command line arrives intact for Pi's node entry, but NOT through pi.CMD, where
 //     cmd expands %VARS%; so Pi starts as `node <cli.js>`.
 //   - A pasted (bracketed) multi-line follow-up arrives as typed.
+//
+// An agent can also be a minimized floating window in the caller's own tab (placement 'float'), which
+// Rex shows as a chip in that tab's corner. Measured 2026-11-30: session.new_layer passes the argv
+// through untouched (quotes, %VARS%), keeps focus where it was with focus:false, and minimizes with
+// set_layer_state. A float has no tab of its own, so it is found by its block id, not by a label: the
+// pane-label extension in the agent relabels its pane to `<project> · <name>`.
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -31,6 +37,8 @@ export type AgentRecord = {
 	readonly rexSession: string;
 	readonly cwd: string;
 	readonly startedAt: string;
+	/** The floating layer holding the agent, for placement 'float'; `window` is then the caller's tab. */
+	readonly layer?: string;
 	/** How many answers its transcript held when it was last prompted (0 at start), so a watch can tell
 	 * this prompt's answer from the previous one. Absent in records written before watch existed. */
 	readonly answersAtPrompt?: number;
@@ -39,6 +47,10 @@ export type AgentRecord = {
 export type AgentState = 'working' | 'blocked' | 'done' | 'idle' | 'error' | 'starting' | 'exited';
 export type AgentStatus = { readonly state: AgentState; readonly kind?: string; readonly message?: string };
 export type Settled = { readonly status: AgentStatus; readonly timedOut: boolean };
+
+export type Placement = 'tab' | 'float';
+/** Where a floating agent sits in the caller's tab while it is not minimized: the right half, near the top. */
+const FLOAT_BOUNDS = [0.5, 0.05, 0.48, 0.6] as const;
 
 export type Launch = { readonly argv: readonly string[]; readonly promptByArgv: boolean };
 
@@ -219,11 +231,14 @@ export async function waitForAgent(deps: Deps, agent: AgentRecord, o: WaitOption
 
 // ── the list of agents ──────────────────────────────────────────────────────────────────────────
 
-const recordFile = (deps: Deps, window: string) => join(deps.store, `${window.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
+// A tab agent's record is named after its tab, as before floats existed; a float shares the caller's
+// tab, so its record is named after its block.
+const recordKey = (agent: Pick<AgentRecord, 'window' | 'block' | 'layer'>) => (agent.layer ? agent.block : agent.window);
+const recordFile = (deps: Deps, key: string) => join(deps.store, `${key.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
 
 function saveRecord(deps: Deps, agent: AgentRecord) {
 	mkdirSync(deps.store, { recursive: true });
-	writeFileSync(recordFile(deps, agent.window), JSON.stringify(agent, null, '\t'));
+	writeFileSync(recordFile(deps, recordKey(agent)), JSON.stringify(agent, null, '\t'));
 }
 
 function loadRecords(deps: Deps): AgentRecord[] {
@@ -234,7 +249,15 @@ function loadRecords(deps: Deps): AgentRecord[] {
 	});
 }
 
-type RexWindow = { window_id: string; label?: string | null; focused_block_id?: string | null };
+type RexLayer = { layer_id: string; kind?: string; blocks?: { block_id: string; label?: string | null }[] | null };
+type RexWindow = { window_id: string; label?: string | null; focused_block_id?: string | null; layers?: RexLayer[] | null };
+
+/** Pure: every block in the session's tabs, with the tab and layer it sits in. */
+function blocksOf(windows: readonly RexWindow[]): Map<string, { window: string; layer: string; kind?: string }> {
+	const blocks = new Map<string, { window: string; layer: string; kind?: string }>();
+	for (const w of windows) for (const l of w.layers ?? []) for (const b of l.blocks ?? []) blocks.set(b.block_id, { window: w.window_id, layer: l.layer_id, kind: l.kind });
+	return blocks;
+}
 
 /** The session's tabs. A session always holds at least the caller's own tab, so an answer with none is
  * a bad answer, never "every agent closed": it throws rather than let listAgents drop every record. */
@@ -252,15 +275,25 @@ export async function callerSession(deps: Deps, env: NodeJS.ProcessEnv = process
 	return who.session_id;
 }
 
-/** Agents in `session`: tabs labelled agent:<name> that have a record. Records of closed tabs are removed. */
+/** Agents in `session`: tabs labelled agent:<name>, and floats whose block is still in its layer, that
+ * have a record. Records of closed tabs and floats are removed. */
 export async function listAgents(deps: Deps, session: string): Promise<AgentRecord[]> {
-	const windows = await sessionWindows(deps, session);
+	return agentsIn(deps, session, await sessionWindows(deps, session));
+}
+
+function agentsIn(deps: Deps, session: string, windows: readonly RexWindow[]): AgentRecord[] {
 	const live = new Map(windows.map((w) => [w.window_id, w]));
+	const blocks = blocksOf(windows);
 	const agents: AgentRecord[] = [];
 	for (const record of loadRecords(deps)) {
 		if (record.rexSession !== session) continue;
+		if (record.layer) {
+			if (blocks.get(record.block)?.layer === record.layer) agents.push(record);
+			else rmSync(recordFile(deps, recordKey(record)), { force: true });
+			continue;
+		}
 		const w = live.get(record.window);
-		if (!w) { rmSync(recordFile(deps, record.window), { force: true }); continue; }
+		if (!w) { rmSync(recordFile(deps, recordKey(record)), { force: true }); continue; }
 		if (w.label === `${TAB_PREFIX}${record.name}`) agents.push(record);
 	}
 	return agents;
@@ -268,7 +301,7 @@ export async function listAgents(deps: Deps, session: string): Promise<AgentReco
 
 export async function findAgent(deps: Deps, session: string, name: string): Promise<AgentRecord> {
 	const agent = (await listAgents(deps, session)).find((a) => a.name === name);
-	if (!agent) throw new Error(`No agent named ${name} in this Rex session. A renamed tab is no longer tracked.`);
+	if (!agent) throw new Error(`No agent named ${name} in this Rex session. A renamed tab is no longer tracked; a closed float is gone.`);
 	return agent;
 }
 
@@ -353,22 +386,26 @@ export type StartOptions = {
 	readonly extraArgs?: readonly string[];
 	readonly wait: boolean;
 	readonly timeoutMs: number;
+	/** 'tab' (default): a background tab. 'float': a minimized floating window in the caller's tab. */
+	readonly placement?: Placement;
 };
 
-/** Opens a background tab `agent:<name>` running the agent, and gives it the prompt if there is one. */
+/** Opens the agent in a background tab `agent:<name>`, or as a minimized float in the caller's tab, and
+ * gives it the prompt if there is one. */
 export async function startAgent(deps: Deps, session: string, o: StartOptions, signal?: AbortSignal): Promise<Outcome> {
 	if (!AGENT_NAME.test(o.name)) throw new Error(`Agent names are lowercase letters, digits, - and _, starting with a letter, at most 32: ${o.name}`);
 	const windows = await sessionWindows(deps, session);
-	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`)) throw new Error(`A tab named ${TAB_PREFIX}${o.name} already exists in this Rex session; pick another name or close it.`);
+	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`) || agentsIn(deps, session, windows).some((a) => a.name === o.name)) {
+		throw new Error(`An agent named ${o.name} already exists in this Rex session; pick another name or close it.`);
+	}
 	const launch = deps.launcher();
 	const byArgv = o.prompt !== undefined && promptFitsArgv(o.prompt, launch);
 	const sessionId = randomUUID();
 	const argv = agentArgv(launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
-	const created = await deps.rex.json(['window', 'new', `${TAB_PREFIX}${o.name}`, '-s', session, '-c', o.cwd, '--focus=false', '--json', '--', ...argv], signal) as { window_id?: string; block_ids?: string[] } | null;
-	const window = created?.window_id;
-	const block = created?.block_ids?.[0];
-	if (!window || !block) throw new Error(`rex window new returned no window or block: ${JSON.stringify(created)}`);
-	const agent: AgentRecord = { name: o.name, sessionId, window, block, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };
+	const placed = o.placement === 'float'
+		? await openFloat(deps, session, windows, o.name, o.cwd, argv, signal)
+		: await openTab(deps, session, o.name, o.cwd, argv, signal);
+	const agent: AgentRecord = { name: o.name, sessionId, ...placed, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };
 	saveRecord(deps, agent);
 	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
 	if (byArgv) {
@@ -395,6 +432,30 @@ export async function watchAgent(deps: Deps, agent: AgentRecord, o: { timeoutMs:
 	return settledOutcome(deps, agent, s, baseline, signal);
 }
 
+async function openTab(deps: Deps, session: string, name: string, cwd: string, argv: readonly string[], signal?: AbortSignal) {
+	const created = await deps.rex.json(['window', 'new', `${TAB_PREFIX}${name}`, '-s', session, '-c', cwd, '--focus=false', '--json', '--', ...argv], signal) as { window_id?: string; block_ids?: string[] } | null;
+	const window = created?.window_id;
+	const block = created?.block_ids?.[0];
+	if (!window || !block) throw new Error(`rex window new returned no window or block: ${JSON.stringify(created)}`);
+	return { window, block };
+}
+
+/** A minimized floating window in the caller's tab. It starts labelled agent:<name>; Pi relabels it. */
+async function openFloat(deps: Deps, session: string, windows: readonly RexWindow[], name: string, cwd: string, argv: readonly string[], signal?: AbortSignal) {
+	const caller = deps.callerBlock ? blocksOf(windows).get(deps.callerBlock) : undefined;
+	if (!caller) throw new Error('placement float needs this Pi\'s own Rex tab, and it was not found in the session; use placement tab.');
+	const created = await deps.rex.json(['api', 'call', 'session.new_layer', JSON.stringify({
+		session_id: session, window_id: caller.window, focus: false, bounds: FLOAT_BOUNDS,
+		layout: { block: { flavor: 'com.superlogical.terminal.shell', label: `${TAB_PREFIX}${name}`, options: { command: argv, cwd } } },
+	})], signal) as { layer_id?: string; block_ids?: string[] } | null;
+	const layer = created?.layer_id;
+	const block = created?.block_ids?.[0];
+	if (!layer || !block) throw new Error(`session.new_layer returned no layer or block: ${JSON.stringify(created)}`);
+	// Minimizing only hides it: a failure leaves the agent running in plain sight, so it is not fatal.
+	await deps.rex.json(['api', 'call', 'session.set_layer_state', JSON.stringify({ session_id: session, layer_id: layer, state: 'minimized' })], signal).catch(() => {});
+	return { window: caller.window, block, layer };
+}
+
 /** Interrupts the agent's current run, as Escape does in its tab. */
 export async function interruptAgent(deps: Deps, agent: AgentRecord, signal?: AbortSignal): Promise<void> {
 	if (agent.block === deps.callerBlock) throw new Error('Refusing to interrupt the pane this Pi runs in.');
@@ -404,6 +465,7 @@ export async function interruptAgent(deps: Deps, agent: AgentRecord, signal?: Ab
 /** Closes the agent's tab, ending the agent. Its transcript stays on disk. */
 export async function closeAgent(deps: Deps, agent: AgentRecord, signal?: AbortSignal): Promise<void> {
 	if (agent.block === deps.callerBlock) throw new Error('Refusing to close the pane this Pi runs in.');
-	await deps.rex.run(['window', 'close', agent.window, '-s', agent.rexSession], undefined, signal);
-	rmSync(recordFile(deps, agent.window), { force: true });
+	if (agent.layer) await deps.rex.json(['api', 'call', 'session.close_layer', JSON.stringify({ session_id: agent.rexSession, layer_id: agent.layer })], signal);
+	else await deps.rex.run(['window', 'close', agent.window, '-s', agent.rexSession], undefined, signal);
+	rmSync(recordFile(deps, recordKey(agent)), { force: true });
 }
