@@ -35,7 +35,7 @@ function setup(o: { launch?: Launch; callerBlock?: string } = {}) {
 	};
 	return { rex, deps, store };
 }
-const base = { cwd: 'C:/work/app', wait: true, timeoutMs: 3000 } as const;
+const base = { cwd: 'C:/work/app', wait: true, timeoutMs: 3000, placement: 'tab' } as const;
 
 try {
 	await check('status comes from the root record of the agent\'s own app; anything else is starting', () => {

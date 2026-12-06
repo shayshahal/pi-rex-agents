@@ -386,7 +386,8 @@ export type StartOptions = {
 	readonly extraArgs?: readonly string[];
 	readonly wait: boolean;
 	readonly timeoutMs: number;
-	/** 'tab' (default): a background tab. 'float': a minimized floating window in the caller's tab. */
+	/** 'float': a minimized floating window in the caller's tab. 'tab': a background tab. Unset: a float
+	 * when the caller's own tab is in the session, otherwise a tab. */
 	readonly placement?: Placement;
 	/** Called once the agent's tab or float exists, before any wait. */
 	readonly onPlaced?: (agent: AgentRecord) => void;
@@ -404,7 +405,8 @@ export async function startAgent(deps: Deps, session: string, o: StartOptions, s
 	const byArgv = o.prompt !== undefined && promptFitsArgv(o.prompt, launch);
 	const sessionId = randomUUID();
 	const argv = agentArgv(launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
-	const placed = o.placement === 'float'
+	const placement = o.placement ?? (deps.callerBlock && blocksOf(windows).has(deps.callerBlock) ? 'float' : 'tab');
+	const placed = placement === 'float'
 		? await openFloat(deps, session, windows, o.name, o.cwd, argv, signal)
 		: await openTab(deps, session, o.name, o.cwd, argv, signal);
 	const agent: AgentRecord = { name: o.name, sessionId, ...placed, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };

@@ -88,6 +88,18 @@ try {
 		await assert.rejects(startAgent(deps, rex.session, { ...base, name: 'lost', wait: false }, undefined), /needs this Pi's own Rex tab/);
 		assert.equal(rex.floats.size, 0);
 	});
+
+	await check('start without placement opens a float in the caller\'s tab, or a tab when Rex cannot find the caller', async () => {
+		const { placement: _, ...unplaced } = base;
+		const here = setup();
+		const { agent: f } = await startAgent(here.deps, here.rex.session, { ...unplaced, name: 'df', wait: false }, undefined);
+		assert.ok(f.layer, 'a float');
+		assert.equal(here.rex.windows.size, 1, 'no new tab');
+		const lost = setup('block:somewhere-else');
+		const { agent: t } = await startAgent(lost.deps, lost.rex.session, { ...unplaced, name: 'dt', wait: false }, undefined);
+		assert.equal(t.layer, undefined, 'a tab');
+		assert.equal(lost.rex.floats.size, 0);
+	});
 	await check('a float to minimize is open and not the focused pane of its tab; tab agents never are', () => {
 		const a = (name: string, layer?: string): AgentRecord => ({ name, sessionId: name, window: 'window:1', block: `block:${name}`, rexSession: 's', cwd: '.', startedAt: '', ...(layer ? { layer } : {}) });
 		const windows = [{ window_id: 'window:1', focused_block_id: 'block:main', layers: [
