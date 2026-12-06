@@ -28,7 +28,7 @@ function setup() {
 	};
 	return { rex, deps };
 }
-const base = { cwd: 'C:/work/app', timeoutMs: 3000 } as const;
+const base = { cwd: 'C:/work/app', timeoutMs: 3000, placement: 'tab' } as const;
 
 /** A Pi that records the messages the tool sends, and runs the tool like Pi does. */
 function recordingPi(deps: Deps) {

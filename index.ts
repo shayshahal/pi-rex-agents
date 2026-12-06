@@ -71,7 +71,7 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 		name: 'rex_agent',
 		label: 'Rex Agent',
 		description:
-			'Run Pi subagents in their own background Rex tabs (tab name agent:<name>), or with placement float as minimized floating windows in this tab, where the user can watch them live. ' +
+			'Run Pi subagents as minimized floating windows in this tab (the default), or with placement tab in their own background Rex tabs (tab name agent:<name>), where the user can watch them live. ' +
 			'start opens the tab and gives the first prompt; prompt sends a follow-up; wait waits for the agent to finish (done), stop (idle), or need the user (blocked); ' +
 			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it. ' +
 			'start and prompt wait by default and include the answer when the agent finishes. ' +
@@ -89,7 +89,7 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 			prompt: Type.Optional(Type.String({ description: 'For start (optional first prompt) and prompt (required)' })),
 			cwd: Type.Optional(Type.String({ description: 'For start: working directory; defaults to this session\'s' })),
 			model: Type.Optional(Type.String({ description: 'For start: passed as --model' })),
-			placement: Type.Optional(StringEnum(['tab', 'float'] as const, { description: 'For start: tab (default) opens a background tab; float opens a minimized floating window in this tab, shown as a chip in its corner. Use float only when the user asks for it.' })),
+			placement: Type.Optional(StringEnum(['tab', 'float'] as const, { description: 'For start: float (default) opens a minimized floating window in this tab, shown as a chip in its corner; tab opens a background tab agent:<name>. Without it, start opens a tab only when this Pi\'s own tab cannot be found.' })),
 			args: Type.Optional(Type.Array(Type.String(), { description: 'For start: extra command-line arguments for the agent' })),
 			wait: Type.Optional(Type.Boolean({ description: 'For start and prompt: wait for the agent to settle (default true)' })),
 			until: Type.Optional(Type.Array(StringEnum(STATES), { description: 'For wait: states that end the wait; default done, blocked, error, or idle after working' })),
