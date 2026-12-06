@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-	abortableSleep, agentArgv, closeAgent, findAgent, interruptAgent, isSettled, listAgents, promptAgent, promptFitsArgv, resolveOnPath,
+	abortableSleep, agentArgv, closeAgent, findAgent, findClosed, listClosed, resumeAgent, interruptAgent, isSettled, listAgents, promptAgent, promptFitsArgv, resolveOnPath,
 	shimScript, startAgent, statusOf, waitForAgent, type Deps, type Launch,
 } from '../src/agents.ts';
 import { FakeRex } from './fake-rex.ts';
@@ -233,6 +233,42 @@ try {
 		assert.equal(unhandled, null);
 	});
 
+	await check('closeWhenDone closes an agent that finished with an answer, and keeps it for resume; a blocked one stays open', async () => {
+		const { rex, deps } = setup();
+		rex.onCreate = (_b, argv) => [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'all done'), record: { state: 'done' } }];
+		const o = await startAgent(deps, rex.session, { ...base, name: 'cwd1', prompt: 'go', closeWhenDone: true, model: 'm', extraArgs: ['--thinking', 'high'] }, undefined);
+		assert.deepEqual([o.answer, o.closed], ['all done', true]);
+		assert.equal(rex.windows.has(o.agent.window), false, 'its tab is closed');
+		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), []);
+		const c = findClosed(deps, rex.session, 'cwd1')!;
+		assert.deepEqual([c.sessionId, c.cwd, c.model, c.extraArgs, c.closeWhenDone], [o.agent.sessionId, 'C:/work/app', 'm', ['--thinking', 'high'], true]);
+		rex.onCreate = () => [{ after: 10, record: { state: 'working' } }, { after: 30, record: { state: 'blocked', msg: 'Pick one' } }];
+		const b = await startAgent(deps, rex.session, { ...base, name: 'cwd2', prompt: 'go', closeWhenDone: true }, undefined);
+		assert.equal(b.status.state, 'blocked');
+		assert.equal(b.closed, undefined);
+		assert.equal(rex.windows.has(b.agent.window), true, 'a blocked agent stays open');
+	});
+
+	await check('resume reopens a closed agent with its Pi session, folder, model and arguments, and reads only the new answer', async () => {
+		const { rex, deps } = setup();
+		rex.onCreate = (_b, argv) => [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'first'), record: { state: 'done' } }];
+		const { agent } = await startAgent(deps, rex.session, { ...base, name: 'res', prompt: 'go', model: 'm' }, undefined);
+		await closeAgent(deps, agent);
+		await assert.rejects(resumeAgent(deps, rex.session, { name: 'nope', wait: true, timeoutMs: 3000 }), /No closed agent named nope/);
+		const argvs: string[][] = [];
+		rex.onCreate = (_b, argv) => { argvs.push([...argv]); return [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'second'), record: { state: 'done' } }]; };
+		const o = await resumeAgent(deps, rex.session, { name: 'res', prompt: 'again', wait: true, timeoutMs: 3000, placement: 'tab' }, undefined);
+		assert.equal(o.answer, 'second');
+		assert.equal(sessionIdOf(argvs[0]), agent.sessionId, 'the same Pi session');
+		assert.deepEqual(argvs[0].slice(argvs[0].indexOf('--model'), argvs[0].indexOf('--model') + 2), ['--model', 'm']);
+		assert.equal(o.agent.cwd, 'C:/work/app');
+		assert.equal(findClosed(deps, rex.session, 'res'), null, 'open again, so no longer listed as closed');
+		await assert.rejects(resumeAgent(deps, rex.session, { name: 'res', wait: false, timeoutMs: 3000 }), /still open/);
+		await closeAgent(deps, o.agent);
+		await startAgent(deps, rex.session, { ...base, name: 'res', wait: false }, undefined);
+		assert.equal(findClosed(deps, rex.session, 'res'), null, 'a new agent of the same name replaces the closed one');
+	});
+
 	await check('list: names are unique per session; closed and renamed tabs drop out; close and interrupt guard the caller', async () => {
 		const { rex, deps, store } = setup();
 		const { agent: one } = await startAgent(deps, rex.session, { ...base, name: 'one', wait: false }, undefined);
@@ -249,7 +285,8 @@ try {
 		await assert.rejects(findAgent(deps, rex.session, 'one'), /No agent named one/);
 		rex.windows.delete(two.window);
 		await listAgents(deps, rex.session);
-		assert.equal(readdirSync(store).length, 0, 'records of closed tabs are removed');
+		assert.deepEqual(readdirSync(store).filter((f) => f.endsWith('.json')), [], 'records of closed tabs are removed');
+		assert.deepEqual(listClosed(deps, rex.session).map((c) => c.name).sort(), ['one', 'two'], 'and kept for resume');
 		const self = setup({ callerBlock: 'block:1' });
 		const { agent: me } = await startAgent(self.deps, self.rex.session, { ...base, name: 'me', wait: false }, undefined);
 		await assert.rejects(closeAgent(self.deps, me), /Refusing/);

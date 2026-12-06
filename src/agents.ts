@@ -42,7 +42,15 @@ export type AgentRecord = {
 	/** How many answers its transcript held when it was last prompted (0 at start), so a watch can tell
 	 * this prompt's answer from the previous one. Absent in records written before watch existed. */
 	readonly answersAtPrompt?: number;
+	/** Close the agent once its parent sees it finish with a new answer (start/prompt with wait, wait, watch). */
+	readonly closeWhenDone?: boolean;
+	/** What it was started with, so resume reopens it the same way. */
+	readonly model?: string;
+	readonly extraArgs?: readonly string[];
 };
+
+/** A closed agent that resume can reopen: its Pi session (transcript) and how it was started. */
+export type ClosedAgent = Pick<AgentRecord, 'name' | 'sessionId' | 'rexSession' | 'cwd' | 'startedAt' | 'closeWhenDone' | 'model' | 'extraArgs'> & { readonly closedAt: string };
 
 export type AgentState = 'working' | 'blocked' | 'done' | 'idle' | 'error' | 'starting' | 'exited';
 export type AgentStatus = { readonly state: AgentState; readonly kind?: string; readonly message?: string };
@@ -241,6 +249,33 @@ function saveRecord(deps: Deps, agent: AgentRecord) {
 	writeFileSync(recordFile(deps, recordKey(agent)), JSON.stringify(agent, null, '\t'));
 }
 
+// A closed agent keeps one record per name and Rex session under closed/, so resume can reopen it.
+// A new agent of the same name replaces it.
+const closedFile = (deps: Deps, session: string, name: string) => join(deps.store, 'closed', `${`${session}_${name}`.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
+
+/** Forgets a live agent whose tab or float is gone, keeping what resume needs. */
+function retire(deps: Deps, agent: AgentRecord) {
+	const closed: ClosedAgent = { name: agent.name, sessionId: agent.sessionId, rexSession: agent.rexSession, cwd: agent.cwd, startedAt: agent.startedAt,
+		...(agent.closeWhenDone ? { closeWhenDone: true } : {}), ...(agent.model ? { model: agent.model } : {}), ...(agent.extraArgs?.length ? { extraArgs: agent.extraArgs } : {}),
+		closedAt: new Date().toISOString() };
+	mkdirSync(join(deps.store, 'closed'), { recursive: true });
+	writeFileSync(closedFile(deps, agent.rexSession, agent.name), JSON.stringify(closed, null, '\t'));
+	rmSync(recordFile(deps, recordKey(agent)), { force: true });
+}
+
+/** The closed agents of `session` that resume can reopen, oldest first. */
+export function listClosed(deps: Deps, session: string): ClosedAgent[] {
+	const dir = join(deps.store, 'closed');
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir).filter((f) => f.endsWith('.json')).flatMap((f) => {
+		try { return [JSON.parse(readFileSync(join(dir, f), 'utf8')) as ClosedAgent]; } catch { return []; }
+	}).filter((c) => c.rexSession === session).sort((a, b) => a.closedAt.localeCompare(b.closedAt));
+}
+
+export function findClosed(deps: Deps, session: string, name: string): ClosedAgent | null {
+	return listClosed(deps, session).find((c) => c.name === name) ?? null;
+}
+
 function loadRecords(deps: Deps): AgentRecord[] {
 	if (!existsSync(deps.store)) return [];
 	return readdirSync(deps.store).filter((f) => f.endsWith('.json')).flatMap((f) => {
@@ -289,11 +324,11 @@ function agentsIn(deps: Deps, session: string, windows: readonly RexWindow[]): A
 		if (record.rexSession !== session) continue;
 		if (record.layer) {
 			if (blocks.get(record.block)?.layer === record.layer) agents.push(record);
-			else rmSync(recordFile(deps, recordKey(record)), { force: true });
+			else retire(deps, record);
 			continue;
 		}
 		const w = live.get(record.window);
-		if (!w) { rmSync(recordFile(deps, recordKey(record)), { force: true }); continue; }
+		if (!w) { retire(deps, record); continue; }
 		if (w.label === `${TAB_PREFIX}${record.name}`) agents.push(record);
 	}
 	return agents;
@@ -316,12 +351,14 @@ export type Outcome = {
 	readonly transcript?: string | null;
 	/** Something the parent should know: a prompt not sent, an agent waiting on the user. */
 	readonly note?: string;
+	/** The agent was closed because it finished with closeWhenDone. */
+	readonly closed?: boolean;
 };
 
 const ANSWER_LIMIT = 50_000;
-export const answerCountOf = (deps: Deps, agent: AgentRecord) => readAnswer(agent.sessionId, deps.transcriptRoot).count;
+export const answerCountOf = (deps: Deps, agent: Pick<AgentRecord, 'sessionId'>) => readAnswer(agent.sessionId, deps.transcriptRoot).count;
 
-export function answerOf(deps: Deps, agent: AgentRecord): { answer: string | null; transcript: string | null } {
+export function answerOf(deps: Deps, agent: Pick<AgentRecord, 'sessionId'>): { answer: string | null; transcript: string | null } {
 	const { answer, transcript } = readAnswer(agent.sessionId, deps.transcriptRoot);
 	if (answer && answer.length > ANSWER_LIMIT) return { answer: `[answer cut to its last ${ANSWER_LIMIT} characters; the full text is in ${transcript}]\n${answer.slice(-ANSWER_LIMIT)}`, transcript };
 	return { answer, transcript };
@@ -344,8 +381,18 @@ async function settledOutcome(deps: Deps, agent: AgentRecord, s: Settled & { see
 	if (!withAnswer) return { agent, status: s.status, timedOut: s.timedOut, ...(note ? { note } : {}) };
 	for (let waited = 0; answerCountOf(deps, agent) <= answersBefore && waited < ANSWER_GRACE_MS; waited += 100) await deps.sleep(100, signal);
 	const fresh = answerCountOf(deps, agent) > answersBefore;
-	return { agent, status: s.status, timedOut: s.timedOut, ...answerOf(deps, agent),
+	const outcome: Outcome = { agent, status: s.status, timedOut: s.timedOut, ...answerOf(deps, agent),
 		...(fresh ? {} : { note: 'Its transcript has no new answer for this prompt (it may have been interrupted); the answer shown is the previous one.' }) };
+	return fresh ? closeIfDone(deps, outcome, signal) : outcome;
+}
+
+/** With closeWhenDone, closes an agent that finished (done, or idle after working) with a new answer.
+ * Its answer is already in the outcome, and resume reopens it. A close that fails leaves it open. */
+export async function closeIfDone(deps: Deps, o: Outcome, signal?: AbortSignal): Promise<Outcome> {
+	if (!o.agent.closeWhenDone || (o.status.state !== 'done' && o.status.state !== 'idle')) return o;
+	try { await closeAgent(deps, o.agent, signal); }
+	catch (e) { return { ...o, note: [o.note, `closeWhenDone could not close it: ${e instanceof Error ? e.message : String(e)}`].filter(Boolean).join('\n') }; }
+	return { ...o, closed: true, note: [o.note, `Closed it (closeWhenDone). resume ${o.agent.name} reopens it with its conversation.`].filter(Boolean).join('\n') };
 }
 const ANSWER_GRACE_MS = 5000;
 
@@ -391,32 +438,64 @@ export type StartOptions = {
 	readonly placement?: Placement;
 	/** Called once the agent's tab or float exists, before any wait. */
 	readonly onPlaced?: (agent: AgentRecord) => void;
+	/** Close it once the parent sees it finish; resume reopens it. */
+	readonly closeWhenDone?: boolean;
+};
+
+export type ResumeOptions = Pick<StartOptions, 'name' | 'prompt' | 'wait' | 'timeoutMs' | 'placement' | 'onPlaced'> & {
+	/** Unset keeps what the agent was started with. */
+	readonly closeWhenDone?: boolean;
 };
 
 /** Opens the agent in a background tab `agent:<name>`, or as a minimized float in the caller's tab, and
- * gives it the prompt if there is one. */
+ * gives it the prompt if there is one. A closed agent of the same name can no longer be resumed. */
 export async function startAgent(deps: Deps, session: string, o: StartOptions, signal?: AbortSignal): Promise<Outcome> {
 	if (!AGENT_NAME.test(o.name)) throw new Error(`Agent names are lowercase letters, digits, - and _, starting with a letter, at most 32: ${o.name}`);
 	const windows = await sessionWindows(deps, session);
 	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`) || agentsIn(deps, session, windows).some((a) => a.name === o.name)) {
 		throw new Error(`An agent named ${o.name} already exists in this Rex session; pick another name or close it.`);
 	}
+	rmSync(closedFile(deps, session, o.name), { force: true });
+	return launchAgent(deps, session, windows, { ...o, sessionId: randomUUID(), answersBefore: 0 }, signal);
+}
+
+/** Reopens a closed agent with its Pi session, so it keeps its conversation: same folder, model and
+ * arguments, as a float by default. Gives it the prompt if there is one. */
+export async function resumeAgent(deps: Deps, session: string, o: ResumeOptions, signal?: AbortSignal): Promise<Outcome> {
+	const windows = await sessionWindows(deps, session);
+	if (agentsIn(deps, session, windows).some((a) => a.name === o.name)) throw new Error(`${o.name} is still open; send it a prompt instead.`);
+	if (windows.some((w) => w.label === `${TAB_PREFIX}${o.name}`)) throw new Error(`A tab agent:${o.name} is open but not tracked; close or rename it first.`);
+	const closed = findClosed(deps, session, o.name);
+	if (!closed) throw new Error(`No closed agent named ${o.name} in this Rex session to resume.`);
+	const outcome = await launchAgent(deps, session, windows, {
+		name: o.name, cwd: closed.cwd, model: closed.model, extraArgs: closed.extraArgs, prompt: o.prompt, wait: o.wait, timeoutMs: o.timeoutMs,
+		placement: o.placement, onPlaced: o.onPlaced, closeWhenDone: o.closeWhenDone ?? closed.closeWhenDone,
+		sessionId: closed.sessionId, answersBefore: answerCountOf(deps, closed),
+	}, signal);
+	// Its live record replaces the closed one, unless closeWhenDone already closed it again (a newer one).
+	const live = findClosed(deps, session, o.name);
+	if (live && live.closedAt === closed.closedAt) rmSync(closedFile(deps, session, o.name), { force: true });
+	return outcome;
+}
+
+async function launchAgent(deps: Deps, session: string, windows: readonly RexWindow[], o: StartOptions & { sessionId: string; answersBefore: number }, signal?: AbortSignal): Promise<Outcome> {
 	const launch = deps.launcher();
 	const byArgv = o.prompt !== undefined && promptFitsArgv(o.prompt, launch);
-	const sessionId = randomUUID();
+	const { sessionId, answersBefore } = o;
 	const argv = agentArgv(launch, { name: o.name, sessionId, model: o.model, extraArgs: o.extraArgs, prompt: byArgv ? o.prompt : undefined });
 	const placement = o.placement ?? (deps.callerBlock && blocksOf(windows).has(deps.callerBlock) ? 'float' : 'tab');
 	const placed = placement === 'float'
 		? await openFloat(deps, session, windows, o.name, o.cwd, argv, signal)
 		: await openTab(deps, session, o.name, o.cwd, argv, signal);
-	const agent: AgentRecord = { name: o.name, sessionId, ...placed, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: 0 };
+	const agent: AgentRecord = { name: o.name, sessionId, ...placed, rexSession: session, cwd: o.cwd, startedAt: new Date().toISOString(), answersAtPrompt: answersBefore,
+		...(o.closeWhenDone ? { closeWhenDone: true } : {}), ...(o.model ? { model: o.model } : {}), ...(o.extraArgs?.length ? { extraArgs: o.extraArgs } : {}) };
 	saveRecord(deps, agent);
 	o.onPlaced?.(agent);
 	if (o.prompt === undefined) return { agent, status: await currentStatus(deps, agent) };
 	if (byArgv) {
 		if (!o.wait) return { agent, status: await currentStatus(deps, agent) };
-		const answered = () => answerCountOf(deps, agent) > 0; // a new session: any answer is this prompt's
-		return settledOutcome(deps, agent, await waitForAgent(deps, agent, { answeredSince: answered, timeoutMs: o.timeoutMs }, signal), 0, signal);
+		const answered = () => answerCountOf(deps, agent) > answersBefore; // any answer past the ones it had is this prompt's
+		return settledOutcome(deps, agent, await waitForAgent(deps, agent, { answeredSince: answered, timeoutMs: o.timeoutMs }, signal), answersBefore, signal);
 	}
 	// The prompt goes in by paste once the agent's UI is up.
 	const ready = await waitForAgent(deps, agent, { until: ['idle', 'done', 'blocked', 'error'], timeoutMs: 60_000 }, signal);
@@ -493,10 +572,10 @@ export async function interruptAgent(deps: Deps, agent: AgentRecord, signal?: Ab
 	await deps.rex.run(['send-key', '-b', agent.block, 'escape'], undefined, signal);
 }
 
-/** Closes the agent's tab, ending the agent. Its transcript stays on disk. */
+/** Closes the agent's tab or float, ending the agent. Its transcript stays on disk, and resume reopens it. */
 export async function closeAgent(deps: Deps, agent: AgentRecord, signal?: AbortSignal): Promise<void> {
 	if (agent.block === deps.callerBlock) throw new Error('Refusing to close the pane this Pi runs in.');
 	if (agent.layer) await deps.rex.json(['api', 'call', 'session.close_layer', JSON.stringify({ session_id: agent.rexSession, layer_id: agent.layer })], signal);
 	else await deps.rex.run(['window', 'close', agent.window, '-s', agent.rexSession], undefined, signal);
-	rmSync(recordFile(deps, recordKey(agent)), { force: true });
+	retire(deps, agent);
 }

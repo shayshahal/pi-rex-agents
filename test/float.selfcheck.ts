@@ -80,7 +80,7 @@ try {
 		assert.deepEqual((await listAgents(deps, rex.session)).map((x) => x.name), ['b']);
 		rex.floats.clear(); // the user closed it in Rex
 		assert.deepEqual(await listAgents(deps, rex.session), []);
-		assert.equal(readdirSync(store).length, 0, 'records of closed floats are removed');
+		assert.deepEqual(readdirSync(store).filter((f) => f.endsWith('.json')), [], 'records of closed floats are removed');
 	});
 
 	await check('a float needs the caller\'s own tab; a caller Rex cannot find gets a clear error and no float', async () => {

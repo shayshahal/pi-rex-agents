@@ -1,10 +1,10 @@
-// Pi extension: the rex_agent tool. Starts Pi subagents (only Pi) in their own background Rex
-// tabs, so the user can watch each one live, and lets this Pi prompt them, wait on the status they
+// Pi extension: the rex_agent tool. Starts Pi subagents (only Pi) as floats in this Pi's Rex tab or in
+// their own background tabs, so the user can watch each one live, and lets this Pi prompt them, wait on the status they
 // report, and read their answers from their transcripts. Registers nothing outside Rex.
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import {
-	abortableSleep, answerOf, callerSession, closeAgent, currentStatus, defaultStore, findAgent, interruptAgent,
+	abortableSleep, answerCountOf, answerOf, callerSession, closeAgent, closeIfDone, currentStatus, findClosed, listClosed, resumeAgent, defaultStore, findAgent, interruptAgent,
 	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, watchAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
 } from './src/agents.ts';
 import { rexCli } from './src/rex-cli.ts';
@@ -58,9 +58,9 @@ export default function rexAgents(pi: ExtensionAPI): void {
 export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 'sendMessage'>, deps: Deps): void {
 	let session: Promise<string> | null = null;
 	const mySession = () => (session ??= callerSession(deps).catch((e) => { session = null; throw e; }));
-	// One watch per agent tab; a new watch of the same agent replaces the old one.
+	// One watch per agent, by its block (floats share the caller's tab); a new watch of the same agent replaces the old one.
 	const watches = new Map<string, AbortController>();
-	const stopWatch = (window: string) => { watches.get(window)?.abort(); watches.delete(window); };
+	const stopWatch = (block: string) => { watches.get(block)?.abort(); watches.delete(block); };
 	// Float agents are minimized whenever focus leaves them. Checked once on this Pi's first rex_agent call
 	// (floats may be left from before a /reload), and after every float start.
 	const keeper = floatKeeper(deps, mySession);
@@ -73,23 +73,27 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 		description:
 			'Run Pi subagents as minimized floating windows in this tab (the default), or with placement tab in their own background Rex tabs (tab name agent:<name>), where the user can watch them live. ' +
 			'start opens the tab and gives the first prompt; prompt sends a follow-up; wait waits for the agent to finish (done), stop (idle), or need the user (blocked); ' +
-			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it. ' +
+			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it; ' +
+			'resume reopens a closed agent with its whole conversation (same folder, model and arguments), optionally with a prompt. ' +
+			'closeWhenDone on start closes the agent once you see it finish with an answer (from start or prompt with wait, wait, or watch); resume brings it back. ' +
 			'start and prompt wait by default and include the answer when the agent finishes. ' +
 			'watch returns at once and adds a message to this conversation (starting a turn) when the agent finishes, needs the user, or exits. Focus never moves.',
 		promptSnippet: 'Start Pi subagents in visible Rex tabs, prompt them, wait for them, and read their answers',
 		promptGuidelines: [
 			'Use rex_agent only when the user asks for a subagent in Rex, a visible or separate agent tab, or a skill tells you to; it is not the default way to delegate.',
 			'A blocked agent is waiting on the user (a question or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
+			'For one-off work (a review, an investigation, a scoped change), start with closeWhenDone: true, so a finished agent does not hold its folder open; resume brings it back with its conversation for a follow-up.',
 			'Answers come from the agent\'s transcript. For long work, ask the agent to write its report to a file and read the file.',
 			'To supervise several agents, start or prompt each with wait:false, then watch each, and end your turn: a notice wakes you as each one settles. Do not call wait in a loop.',
 		],
 		parameters: Type.Object({
-			action: StringEnum(['start', 'prompt', 'wait', 'watch', 'result', 'list', 'get', 'interrupt', 'close'] as const, { description: 'What to do' }),
+			action: StringEnum(['start', 'prompt', 'wait', 'watch', 'result', 'list', 'get', 'interrupt', 'close', 'resume'] as const, { description: 'What to do' }),
 			name: Type.Optional(Type.String({ pattern: '^[a-z][a-z0-9_-]{0,31}$', description: 'Agent name; its tab is agent:<name>. Required except for list.' })),
-			prompt: Type.Optional(Type.String({ description: 'For start (optional first prompt) and prompt (required)' })),
+			prompt: Type.Optional(Type.String({ description: 'For start and resume (optional first prompt) and prompt (required)' })),
 			cwd: Type.Optional(Type.String({ description: 'For start: working directory; defaults to this session\'s' })),
 			model: Type.Optional(Type.String({ description: 'For start: passed as --model' })),
-			placement: Type.Optional(StringEnum(['tab', 'float'] as const, { description: 'For start: float (default) opens a minimized floating window in this tab, shown as a chip in its corner; tab opens a background tab agent:<name>. Without it, start opens a tab only when this Pi\'s own tab cannot be found.' })),
+			placement: Type.Optional(StringEnum(['tab', 'float'] as const, { description: 'For start and resume: float (default) opens a minimized floating window in this tab, shown as a chip in its corner; tab opens a background tab agent:<name>. Without it, start opens a tab only when this Pi\'s own tab cannot be found.' })),
+			closeWhenDone: Type.Optional(Type.Boolean({ description: 'For start and resume: close the agent once you see it finish with an answer; resume reopens it. resume keeps the start setting unless given.' })),
 			args: Type.Optional(Type.Array(Type.String(), { description: 'For start: extra command-line arguments for the agent' })),
 			wait: Type.Optional(Type.Boolean({ description: 'For start and prompt: wait for the agent to settle (default true)' })),
 			until: Type.Optional(Type.Array(StringEnum(STATES), { description: 'For wait: states that end the wait; default done, blocked, error, or idle after working' })),
@@ -108,9 +112,12 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 			switch (params.action) {
 				case 'list': {
 					const agents = await listAgents(deps, s);
-					if (!agents.length) return text('No agents in this Rex session.');
+					const live = new Set(agents.map((a) => a.name));
+					const closed = listClosed(deps, s).filter((c) => !live.has(c.name));
+					if (!agents.length && !closed.length) return text('No agents in this Rex session.');
 					const rows = await Promise.all(agents.map(async (a) => describeAgent(a, await currentStatus(deps, a))));
-					return text(rows.join('\n'), { agents });
+					if (closed.length) rows.push(`Closed, can be resumed: ${closed.map((c) => c.name).join(', ')}`);
+					return text(rows.join('\n'), { agents, closed });
 				}
 				case 'get': {
 					const a = await named();
@@ -120,7 +127,14 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 					if (!params.name) throw new Error("'name' is required for start");
 					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Started agent:${params.name}; waiting for it…` }], details: {} });
 					const o = await startAgent(deps, s, { name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs, placement: params.placement,
-						onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
+						closeWhenDone: params.closeWhenDone, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
+					return text(formatOutcome(o), o);
+				}
+				case 'resume': {
+					if (!params.name) throw new Error("'name' is required for resume");
+					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Resumed ${params.name}; waiting for it…` }], details: {} });
+					const o = await resumeAgent(deps, s, { name: params.name, prompt: params.prompt, wait, timeoutMs, placement: params.placement,
+						closeWhenDone: params.closeWhenDone, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
 					return text(formatOutcome(o), o);
 				}
 				case 'prompt': {
@@ -135,24 +149,35 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 					onUpdate?.({ content: [{ type: 'text', text: `Waiting for ${a.name}…` }], details: {} });
 					const r = await waitForAgent(deps, a, { until: params.until, timeoutMs }, signal);
 					const done = r.status.state === 'done' || r.status.state === 'idle' || r.status.state === 'exited';
-					return text(formatOutcome({ agent: a, status: r.status, timedOut: r.timedOut, ...(done ? answerOf(deps, a) : {}),
-						...(r.status.state === 'blocked' ? { note: 'The agent is waiting on the user. Ask the user to answer it in the agent\'s tab.' } : {}) }), r);
+					const settled: Outcome = { agent: a, status: r.status, timedOut: r.timedOut, ...(done ? answerOf(deps, a) : {}),
+						...(r.status.state === 'blocked' ? { note: 'The agent is waiting on the user. Ask the user to answer it in the agent\'s tab.' } : {}) };
+					// It finished this run when its transcript holds an answer past the ones it had at its last prompt.
+					const answered = answerCountOf(deps, a) > (a.answersAtPrompt ?? Infinity);
+					const o = answered && !r.timedOut ? await closeIfDone(deps, settled, signal) : settled;
+					return text(formatOutcome(o), o);
 				}
 				case 'watch': {
 					const a = await named();
-					stopWatch(a.window);
+					stopWatch(a.block);
 					const c = new AbortController();
-					watches.set(a.window, c);
+					watches.set(a.block, c);
 					const notify = (content: string, details: unknown) =>
 						pi.sendMessage({ customType: 'rex-agent-watch', content, display: true, details }, { triggerTurn: true, deliverAs: 'followUp' });
 					// Not awaited: the tool returns now and the notice arrives as its own message later.
 					void watchAgent(deps, a, { timeoutMs }, c.signal).then(
-						(o) => { if (watches.get(a.window) !== c) return; watches.delete(a.window); notify(watchNotice(o), o); },
-						(e) => { if (c.signal.aborted || watches.get(a.window) !== c) return; watches.delete(a.window); notify(`rex_agent watch: watching ${a.name} failed: ${e instanceof Error ? e.message : String(e)}`, {}); },
+						(o) => { if (watches.get(a.block) !== c) return; watches.delete(a.block); notify(watchNotice(o), o); },
+						(e) => { if (c.signal.aborted || watches.get(a.block) !== c) return; watches.delete(a.block); notify(`rex_agent watch: watching ${a.name} failed: ${e instanceof Error ? e.message : String(e)}`, {}); },
 					);
 					return text(`Watching ${a.name}. A notice will start a new turn when it finishes, needs the user, or exits (within ${Math.round(timeoutMs / 60000)} min). You can end your turn now.`);
 				}
 				case 'result': {
+					if (!params.name) throw new Error("'name' is required for result");
+					const live = (await listAgents(deps, s)).find((x) => x.name === params.name);
+					const gone = live ? null : findClosed(deps, s, params.name);
+					if (gone) {
+						const r = answerOf(deps, gone);
+						return text([`${gone.name} is closed; resume reopens it.`, r.answer === null ? 'No answer in its transcript.' : `\nAnswer:\n${r.answer}`].join('\n'), r);
+					}
 					const a = await named();
 					const r = answerOf(deps, a);
 					return text(formatOutcome({ agent: a, status: await currentStatus(deps, a), ...r }), r);
@@ -164,9 +189,9 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 				}
 				case 'close': {
 					const a = await named();
-					stopWatch(a.window);
+					stopWatch(a.block);
 					await closeAgent(deps, a, signal);
-					return text(`Closed agent:${a.name}. Its transcript stays on disk.`);
+					return text(`Closed agent:${a.name}. Its transcript stays on disk; resume reopens it.`);
 				}
 				default:
 					throw new Error(`Unknown action: ${String(params.action)}`);
