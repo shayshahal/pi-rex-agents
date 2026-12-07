@@ -75,14 +75,14 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 			'start opens the tab and gives the first prompt; prompt sends a follow-up; wait waits for the agent to finish (done), stop (idle), or need the user (blocked); ' +
 			'result reads its last answer from its transcript; list/get show status; interrupt presses Escape in its tab; close ends it; ' +
 			'resume reopens a closed agent with its whole conversation (same folder, model and arguments), optionally with a prompt. ' +
-			'closeWhenDone on start closes the agent once you see it finish with an answer (from start or prompt with wait, wait, or watch); resume brings it back. ' +
+			'start closes the agent once you see it finish with an answer (from start or prompt with wait, wait, or watch), unless closeWhenDone is false; resume brings it back with its conversation. ' +
 			'start and prompt wait by default and include the answer when the agent finishes. ' +
 			'watch returns at once and adds a message to this conversation (starting a turn) when the agent finishes, needs the user, or exits. Focus never moves.',
 		promptSnippet: 'Start Pi subagents in visible Rex tabs, prompt them, wait for them, and read their answers',
 		promptGuidelines: [
 			'Use rex_agent only when the user asks for a subagent in Rex, a visible or separate agent tab, or a skill tells you to; it is not the default way to delegate.',
 			'A blocked agent is waiting on the user (a question or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
-			'For one-off work (a review, an investigation, a scoped change), start with closeWhenDone: true, so a finished agent does not hold its folder open; resume brings it back with its conversation for a follow-up.',
+			'A finished agent closes once you see its answer (closeWhenDone, the default), so it does not hold its folder open; send a follow-up with resume and a prompt. Pass closeWhenDone: false only when you will prompt it again right away.',
 			'Answers come from the agent\'s transcript. For long work, ask the agent to write its report to a file and read the file.',
 			'To supervise several agents, start or prompt each with wait:false, then watch each, and end your turn: a notice wakes you as each one settles. Do not call wait in a loop.',
 		],
@@ -93,7 +93,7 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 			cwd: Type.Optional(Type.String({ description: 'For start: working directory; defaults to this session\'s' })),
 			model: Type.Optional(Type.String({ description: 'For start: passed as --model' })),
 			placement: Type.Optional(StringEnum(['tab', 'float'] as const, { description: 'For start and resume: float (default) opens a minimized floating window in this tab, shown as a chip in its corner; tab opens a background tab agent:<name>. Without it, start opens a tab only when this Pi\'s own tab cannot be found.' })),
-			closeWhenDone: Type.Optional(Type.Boolean({ description: 'For start and resume: close the agent once you see it finish with an answer; resume reopens it. resume keeps the start setting unless given.' })),
+			closeWhenDone: Type.Optional(Type.Boolean({ description: 'For start and resume: close the agent once you see it finish with an answer (default true for start); resume reopens it. resume keeps the start setting unless given.' })),
 			args: Type.Optional(Type.Array(Type.String(), { description: 'For start: extra command-line arguments for the agent' })),
 			wait: Type.Optional(Type.Boolean({ description: 'For start and prompt: wait for the agent to settle (default true)' })),
 			until: Type.Optional(Type.Array(StringEnum(STATES), { description: 'For wait: states that end the wait; default done, blocked, error, or idle after working' })),
@@ -127,7 +127,9 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 					if (!params.name) throw new Error("'name' is required for start");
 					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Started agent:${params.name}; waiting for it…` }], details: {} });
 					const o = await startAgent(deps, s, { name: params.name, cwd: params.cwd ?? ctx.cwd, prompt: params.prompt, model: params.model, extraArgs: params.args, wait, timeoutMs, placement: params.placement,
-						closeWhenDone: params.closeWhenDone, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
+						// Default on (2026-12-07): an opt-in was not used — six audit agents stayed open after
+						// their watches reported them done, each holding the worktree it ran in.
+						closeWhenDone: params.closeWhenDone ?? true, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
 					return text(formatOutcome(o), o);
 				}
 				case 'resume': {

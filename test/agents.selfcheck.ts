@@ -282,7 +282,7 @@ try {
 		assert.deepEqual(rex.keys, [{ block: one.block, keys: ['escape'] }]);
 		await closeAgent(deps, one);
 		assert.equal(rex.windows.has(one.window), false);
-		await assert.rejects(findAgent(deps, rex.session, 'one'), /No agent named one/);
+		await assert.rejects(findAgent(deps, rex.session, 'one'), /one is closed: .*resume one reopens it/);
 		rex.windows.delete(two.window);
 		await listAgents(deps, rex.session);
 		assert.deepEqual(readdirSync(store).filter((f) => f.endsWith('.json')), [], 'records of closed tabs are removed');
