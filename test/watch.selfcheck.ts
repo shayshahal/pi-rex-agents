@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerRexAgent, watchNotice } from '../index.ts';
-import { abortableSleep, findAgent, promptAgent, startAgent, watchAgent, type Deps } from '../src/agents.ts';
+import { abortableSleep, findAgent, listAgents, promptAgent, startAgent, watchAgent, type Deps } from '../src/agents.ts';
 import { FakeRex } from './fake-rex.ts';
 
 let passed = 0;
@@ -65,6 +65,17 @@ try {
 		const o = await watchAgent(deps, await findAgent(deps, rex.session, 'q'), { timeoutMs: 3000 });
 		assert.deepEqual([o.status.state, o.answer], ['done', 'quick']);
 		assert.ok(Date.now() - started < 500);
+	});
+
+	await check('through the tool, start closes a finished agent by default; closeWhenDone: false keeps it open', async () => {
+		const { rex, deps } = setup();
+		const { run } = recordingPi(deps);
+		rex.onCreate = (_b, argv) => [{ after: 5, record: { state: 'working' } }, { after: 20, run: () => answer(sessionIdOf(argv), 'done'), record: { state: 'done' } }];
+		const closed = await run({ action: 'start', name: 'dflt', prompt: 'go', placement: 'tab' });
+		assert.match(closed, /Closed it \(closeWhenDone\)/);
+		const kept = await run({ action: 'start', name: 'keep', prompt: 'go', placement: 'tab', closeWhenDone: false });
+		assert.doesNotMatch(kept, /Closed it/);
+		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), ['keep']);
 	});
 
 	await check('watch reports an agent that stops for the user, and one that exits', async () => {

@@ -336,8 +336,15 @@ function agentsIn(deps: Deps, session: string, windows: readonly RexWindow[]): A
 
 export async function findAgent(deps: Deps, session: string, name: string): Promise<AgentRecord> {
 	const agent = (await listAgents(deps, session)).find((a) => a.name === name);
-	if (!agent) throw new Error(`No agent named ${name} in this Rex session. A renamed tab is no longer tracked; a closed float is gone.`);
-	return agent;
+	if (agent) return agent;
+	// A float whose program exits is removed by Rex with it, so an agent that failed at startup only shows
+	// as closed (2026-12-07: audit-perm exited within seconds and its parent saw "No agent named").
+	const closed = findClosed(deps, session, name);
+	if (closed) {
+		const lived = Math.round((Date.parse(closed.closedAt) - Date.parse(closed.startedAt)) / 1000);
+		throw new Error(`${name} is closed: its tab or float was closed, or its program exited (${lived}s after it started${lived < 30 ? ', so it probably failed to start' : ''}). resume ${name} reopens it with its conversation, and a prompt if it never got one.`);
+	}
+	throw new Error(`No agent named ${name} in this Rex session. A renamed tab is no longer tracked.`);
 }
 
 // ── actions ─────────────────────────────────────────────────────────────────────────────────────

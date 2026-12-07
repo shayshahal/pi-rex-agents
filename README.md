@@ -10,7 +10,7 @@ The tool is opt-in: Pi uses it when you ask for a subagent in Rex, a visible age
 
 | Action | Does |
 |---|---|
-| `start` | Opens Pi as a minimized float in this tab (or a background tab `agent:<name>` with `placement: "tab"`), in this session's folder (or `cwd`), with an optional first `prompt`, `model` and extra `args`. Waits and returns the answer unless `wait: false`. `closeWhenDone: true` closes it once it finishes. |
+| `start` | Opens Pi as a minimized float in this tab (or a background tab `agent:<name>` with `placement: "tab"`), in this session's folder (or `cwd`), with an optional first `prompt`, `model` and extra `args`. Waits and returns the answer unless `wait: false`. It closes once it finishes (`closeWhenDone`, on by default; `false` keeps it open). |
 | `prompt` | Sends a follow-up (pasted, then Enter). Refused while the agent works or waits on you. |
 | `wait` | Waits until the agent is done, stopped (idle after working), or needs you (blocked), or exits. `until` narrows it. |
 | `watch` | Returns at once. When the agent's current run ends (done, stopped, needs you, or exits), a notice is added to this Pi's conversation and starts a turn, even if this Pi was idle. |
@@ -26,7 +26,7 @@ Waits time out after `timeoutSeconds` (default 30 minutes) and say so; the agent
 
 **Supervising a team.** Start or prompt each agent with `wait: false`, `watch` each, and end the turn. Pi is woken by one notice per agent as each run ends, so it never sits in a `wait`. A notice holds the first 4,000 characters of the answer; `result` reads the rest. The run a watch reports is the one after the agent's last prompt: a `done` left from an earlier prompt doesn't count, and a run that finished before the watch began is reported at once. Watching an agent again replaces the earlier watch. `close` and Pi exiting cancel it. A watch gives up after `timeoutSeconds` (default 6 hours) and says so in its notice.
 
-**Closing when done.** With `closeWhenDone: true` on `start` (or `resume`), the agent closes once its parent sees it finish with a new answer: from `start` or `prompt` with `wait`, from `wait`, or from a `watch` notice. Its answer is in that result, and its folder is free again, so `wf reap` can remove a round's worktree. An agent that needs you, fails, or is interrupted without an answer stays open. Nobody sees an agent finish when it was started with `wait: false` and never waited for or watched, so it stays open too.
+**Closing when done.** By default (`closeWhenDone`, unless `false` on `start`), the agent closes once its parent sees it finish with a new answer: from `start` or `prompt` with `wait`, from `wait`, or from a `watch` notice. Its answer is in that result, and its folder is free again, so `wf reap` can remove a round's worktree. An agent that needs you, fails, or is interrupted without an answer stays open. Nobody sees an agent finish when it was started with `wait: false` and never waited for or watched, so it stays open too.
 
 **Resuming.** Every agent runs as `pi --session-id <id>` in its folder, and its transcript stays on disk after it closes. `resume <name>` starts Pi again with that id in that folder, so it continues the same conversation. A closed agent is remembered per name and Rex session in `~/.pi/agent/rex-agents/closed/`, whether it was closed by `close`, by `closeWhenDone`, or by you in Rex; starting a new agent with the same name replaces it.
 
