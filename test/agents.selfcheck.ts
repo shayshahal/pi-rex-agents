@@ -249,6 +249,33 @@ try {
 		assert.equal(rex.windows.has(b.agent.window), true, 'a blocked agent stays open');
 	});
 
+	await check('closeWhenDone keeps open an agent that waits on the person in the Inbox, and takes its answers as the next run\'s start', async () => {
+		const { rex, deps: plain } = setup();
+		const asked: string[] = [];
+		let waits: { questions: number; actions: number; threads: number } | null = { questions: 1, actions: 0, threads: 1 };
+		const deps: Deps = { ...plain, inbox: async (a) => { asked.push(`${a.sessionId}@${a.cwd}`); return waits; } };
+		rex.onCreate = (_b, argv) => [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'asked in the Inbox'), record: { state: 'done' } }];
+		const o = await startAgent(deps, rex.session, { ...base, name: 'ask', prompt: 'go', closeWhenDone: true }, undefined);
+		assert.deepEqual([o.answer, o.closed, o.keptForInbox], ['asked in the Inbox', undefined, { questions: 1, actions: 0, threads: 1 }]);
+		assert.match(o.note!, /Kept it open \(closeWhenDone\): it waits on the person, with 1 question in 1 Plannotator Inbox thread/);
+		assert.deepEqual(asked, [`${o.agent.sessionId}@C:/work/app`]);
+		assert.equal(rex.windows.has(o.agent.window), true, 'still open, so the reply can wake it');
+		const live = await findAgent(deps, rex.session, 'ask');
+		assert.equal(live.answersAtPrompt, 1, 'the next run starts after the answer it just gave');
+		// Nothing open (answered), or the Inbox cannot tell: it closes as before.
+		waits = { questions: 0, actions: 0, threads: 0 };
+		rex.onCreate = (_b, argv) => [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'done'), record: { state: 'done' } }];
+		assert.equal((await startAgent(deps, rex.session, { ...base, name: 'ans', prompt: 'go', closeWhenDone: true }, undefined)).closed, true);
+		waits = null;
+		assert.equal((await startAgent(deps, rex.session, { ...base, name: 'unk', prompt: 'go', closeWhenDone: true }, undefined)).closed, true);
+		const throws: Deps = { ...plain, inbox: async () => { throw new Error('inbox down'); } };
+		assert.equal((await startAgent(throws, rex.session, { ...base, name: 'thr', prompt: 'go', closeWhenDone: true }, undefined)).closed, true);
+		// Without closeWhenDone the Inbox is not asked at all.
+		asked.length = 0;
+		await startAgent(deps, rex.session, { ...base, name: 'opn', prompt: 'go' }, undefined);
+		assert.deepEqual(asked, []);
+	});
+
 	await check('resume reopens a closed agent with its Pi session, folder, model and arguments, and reads only the new answer', async () => {
 		const { rex, deps } = setup();
 		rex.onCreate = (_b, argv) => [{ after: 10, record: { state: 'working' } }, { after: 40, run: () => answer(sessionIdOf(argv), 'first'), record: { state: 'done' } }];
