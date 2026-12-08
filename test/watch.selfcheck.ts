@@ -78,6 +78,47 @@ try {
 		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), ['keep']);
 	});
 
+	await check('an agent kept open for the Inbox is watched again: the reply\'s run is reported, and then it closes', async () => {
+		const { rex, deps: plain } = setup();
+		let waits = { questions: 1, actions: 0, threads: 1 };
+		const deps: Deps = { ...plain, inbox: async () => waits };
+		rex.onCreate = (_b, argv) => [{ after: 5, record: { state: 'working' } }, { after: 60, run: () => answer(sessionIdOf(argv), 'asked'), record: { state: 'done' } }];
+		await startAgent(deps, rex.session, { ...base, name: 'ib', prompt: 'go', wait: false, closeWhenDone: true }, undefined);
+		const pi = recordingPi(deps);
+		await pi.run({ action: 'watch', name: 'ib' });
+		await abortableSleep(300);
+		assert.equal(pi.sent.length, 1);
+		assert.match(pi.sent[0].content, /ib has settled[\s\S]*Kept it open \(closeWhenDone\)[\s\S]*Watching it again/);
+		const agent = await findAgent(deps, rex.session, 'ib');
+		await abortableSleep(200);
+		assert.equal(pi.sent.length, 1, 'the done of the run it already reported does not settle the new watch');
+		// The person answers; the Inbox wakes the agent in its tab (no prompt through rex_agent), and it finishes.
+		waits = { questions: 0, actions: 0, threads: 0 };
+		rex.report(agent.block, { state: 'working' });
+		await abortableSleep(30);
+		answer(agent.sessionId, 'built it');
+		rex.report(agent.block, { state: 'done' });
+		await abortableSleep(300);
+		assert.equal(pi.sent.length, 2);
+		assert.match(pi.sent[1].content, /ib has settled[\s\S]*Closed it \(closeWhenDone\)[\s\S]*Answer:\nbuilt it/);
+		assert.doesNotMatch(pi.sent[1].content, /Watching it again/);
+		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), []);
+		assert.equal(rex.following, 0);
+	});
+
+	await check('start with wait reports the kept agent and starts the watch itself', async () => {
+		const { rex, deps: plain } = setup();
+		const deps: Deps = { ...plain, inbox: async () => ({ questions: 0, actions: 1, threads: 1 }) };
+		const pi = recordingPi(deps);
+		rex.onCreate = (_b, argv) => [{ after: 5, record: { state: 'working' } }, { after: 20, run: () => answer(sessionIdOf(argv), 'please deploy'), record: { state: 'done' } }];
+		const reply = await pi.run({ action: 'start', name: 'sw', prompt: 'go', placement: 'tab' });
+		assert.match(reply, /Kept it open \(closeWhenDone\): it waits on the person, with 1 action item[\s\S]*Watching it again/);
+		assert.deepEqual((await listAgents(deps, rex.session)).map((a) => a.name), ['sw']);
+		pi.shutdown();
+		await abortableSleep(30);
+		assert.equal(rex.following, 0, 'the watch it started stops with Pi');
+	});
+
 	await check('watch reports an agent that stops for the user, and one that exits', async () => {
 		const { rex, deps } = setup();
 		rex.onCreate = () => [{ after: 5, record: { state: 'working' } }, { after: 40, record: { state: 'blocked', kind: 'question', msg: 'Which file?' } }];

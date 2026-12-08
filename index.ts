@@ -7,6 +7,7 @@ import {
 	abortableSleep, answerCountOf, answerOf, callerSession, closeAgent, closeIfDone, currentStatus, findClosed, listClosed, resumeAgent, defaultStore, findAgent, interruptAgent,
 	listAgents, machineLauncher, promptAgent, startAgent, waitForAgent, watchAgent, type AgentRecord, type AgentStatus, type Deps, type Outcome,
 } from './src/agents.ts';
+import { plannotatorInbox } from './src/inbox.ts';
 import { rexCli } from './src/rex-cli.ts';
 import { floatKeeper } from './src/float-keeper.ts';
 
@@ -20,6 +21,7 @@ const DEFAULT_WATCH_S = 6 * 60 * 60;
 /** A watch notice carries the start of the answer only, so a supervisor of many agents keeps a small
  * context; the result action reads the rest. */
 const WATCH_ANSWER_LIMIT = 4000;
+const WATCH_AGAIN = 'Watching it again: a notice comes when it settles after the person answers. You can end your turn now.';
 
 const describeStatus = (s: AgentStatus) => `${s.state}${s.kind ? ` (${s.kind})` : ''}${s.message ? `: ${s.message}` : ''}`;
 const describeAgent = (a: AgentRecord, s: AgentStatus) => `${a.name} ${a.layer ? 'float in this tab' : `tab agent:${a.name}`}: ${describeStatus(s)}`;
@@ -51,6 +53,7 @@ export default function rexAgents(pi: ExtensionAPI): void {
 		launcher: machineLauncher,
 		sleep: abortableSleep,
 		pollMs: 2000,
+		inbox: plannotatorInbox(),
 	});
 }
 
@@ -66,6 +69,31 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 	const keeper = floatKeeper(deps, mySession);
 	let keeperChecked = false;
 	pi.on('session_shutdown', () => { for (const c of watches.values()) c.abort(); watches.clear(); keeper.stop(); });
+	const notify = (content: string, details: unknown) =>
+		pi.sendMessage({ customType: 'rex-agent-watch', content, display: true, details }, { triggerTurn: true, deliverAs: 'followUp' });
+	/** Watches the agent in the background; the notice starts a turn. An agent kept open for the Inbox is
+	 * watched again, so the run the person's reply starts is reported too. */
+	const armWatch = (a: AgentRecord, timeoutMs: number) => {
+		stopWatch(a.block);
+		const c = new AbortController();
+		watches.set(a.block, c);
+		// Not awaited: the tool returns now and the notice arrives as its own message later.
+		void watchAgent(deps, a, { timeoutMs }, c.signal).then(
+			(o) => {
+				if (watches.get(a.block) !== c) return;
+				watches.delete(a.block);
+				if (o.keptForInbox && !o.timedOut) armWatch(o.agent, timeoutMs);
+				notify(watchNotice(o.keptForInbox && !o.timedOut ? { ...o, note: `${o.note}\n${WATCH_AGAIN}` } : o), o);
+			},
+			(e) => { if (c.signal.aborted || watches.get(a.block) !== c) return; watches.delete(a.block); notify(`rex_agent watch: watching ${a.name} failed: ${e instanceof Error ? e.message : String(e)}`, {}); },
+		);
+	};
+	/** An outcome whose agent was kept open for the Inbox gets a watch, whatever action returned it. */
+	const followKept = (o: Outcome): Outcome => {
+		if (!o.keptForInbox) return o;
+		armWatch(o.agent, DEFAULT_WATCH_S * 1000);
+		return { ...o, note: `${o.note}\n${WATCH_AGAIN}` };
+	};
 
 	pi.registerTool({
 		name: 'rex_agent',
@@ -82,7 +110,7 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 		promptGuidelines: [
 			'Use rex_agent only when the user asks for a subagent in Rex, a visible or separate agent tab, or a skill tells you to; it is not the default way to delegate.',
 			'A blocked agent is waiting on the user (a question or permission prompt): tell the user to answer it in the agent\'s tab. Never answer it by sending keys yourself.',
-			'A finished agent closes once you see its answer (closeWhenDone, the default), so it does not hold its folder open; send a follow-up with resume and a prompt. Pass closeWhenDone: false only when you will prompt it again right away.',
+			'A finished agent closes once you see its answer (closeWhenDone, the default), so it does not hold its folder open; send a follow-up with resume and a prompt. Pass closeWhenDone: false only when you will prompt it again right away. An agent that asked the person something in the Plannotator Inbox stays open instead, so their reply can wake it, and is watched again: do not close it yourself.',
 			'Answers come from the agent\'s transcript. For long work, ask the agent to write its report to a file and read the file.',
 			'To supervise several agents, start or prompt each with wait:false, then watch each, and end your turn: a notice wakes you as each one settles. Do not call wait in a loop.',
 		],
@@ -130,21 +158,21 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 						// Default on (2026-12-07): an opt-in was not used — six audit agents stayed open after
 						// their watches reported them done, each holding the worktree it ran in.
 						closeWhenDone: params.closeWhenDone ?? true, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
-					return text(formatOutcome(o), o);
+					return text(formatOutcome(followKept(o)), o);
 				}
 				case 'resume': {
 					if (!params.name) throw new Error("'name' is required for resume");
 					if (params.prompt !== undefined && wait) onUpdate?.({ content: [{ type: 'text', text: `Resumed ${params.name}; waiting for it…` }], details: {} });
 					const o = await resumeAgent(deps, s, { name: params.name, prompt: params.prompt, wait, timeoutMs, placement: params.placement,
 						closeWhenDone: params.closeWhenDone, onPlaced: (a) => { if (a.layer) keeper.ensure(); } }, signal);
-					return text(formatOutcome(o), o);
+					return text(formatOutcome(followKept(o)), o);
 				}
 				case 'prompt': {
 					if (!params.prompt) throw new Error("'prompt' is required for prompt");
 					const a = await named();
 					if (wait) onUpdate?.({ content: [{ type: 'text', text: `Prompted ${a.name}; waiting for it…` }], details: {} });
 					const o = await promptAgent(deps, a, params.prompt, { wait, timeoutMs }, signal);
-					return text(formatOutcome(o), o);
+					return text(formatOutcome(followKept(o)), o);
 				}
 				case 'wait': {
 					const a = await named();
@@ -156,20 +184,11 @@ export function registerRexAgent(pi: Pick<ExtensionAPI, 'on' | 'registerTool' | 
 					// It finished this run when its transcript holds an answer past the ones it had at its last prompt.
 					const answered = answerCountOf(deps, a) > (a.answersAtPrompt ?? Infinity);
 					const o = answered && !r.timedOut ? await closeIfDone(deps, settled, signal) : settled;
-					return text(formatOutcome(o), o);
+					return text(formatOutcome(followKept(o)), o);
 				}
 				case 'watch': {
 					const a = await named();
-					stopWatch(a.block);
-					const c = new AbortController();
-					watches.set(a.block, c);
-					const notify = (content: string, details: unknown) =>
-						pi.sendMessage({ customType: 'rex-agent-watch', content, display: true, details }, { triggerTurn: true, deliverAs: 'followUp' });
-					// Not awaited: the tool returns now and the notice arrives as its own message later.
-					void watchAgent(deps, a, { timeoutMs }, c.signal).then(
-						(o) => { if (watches.get(a.block) !== c) return; watches.delete(a.block); notify(watchNotice(o), o); },
-						(e) => { if (c.signal.aborted || watches.get(a.block) !== c) return; watches.delete(a.block); notify(`rex_agent watch: watching ${a.name} failed: ${e instanceof Error ? e.message : String(e)}`, {}); },
-					);
+					armWatch(a, timeoutMs);
 					return text(`Watching ${a.name}. A notice will start a new turn when it finishes, needs the user, or exits (within ${Math.round(timeoutMs / 60000)} min). You can end your turn now.`);
 				}
 				case 'result': {
