@@ -21,6 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { describeWait, waitsOnPerson, type InboxPort, type InboxWait } from './inbox.ts';
 import type { RexBlockEvent, RexPort, StatusRecord } from './rex-cli.ts';
 import { readAnswer } from './transcripts.ts';
 
@@ -75,6 +76,9 @@ export type Deps = {
 	readonly pollMs: number;
 	/** Where Pi's transcripts live; undefined uses Pi's default. */
 	readonly transcriptRoot?: string;
+	/** What an agent still waits on in the Plannotator Inbox; closeWhenDone keeps such an agent open.
+	 * Undefined: nothing is checked, and a finished agent closes. */
+	readonly inbox?: InboxPort;
 };
 
 export const defaultStore = () => join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'), 'rex-agents');
@@ -360,6 +364,8 @@ export type Outcome = {
 	readonly note?: string;
 	/** The agent was closed because it finished with closeWhenDone. */
 	readonly closed?: boolean;
+	/** closeWhenDone kept the agent open: it waits on the person in the Plannotator Inbox. */
+	readonly keptForInbox?: InboxWait;
 };
 
 const ANSWER_LIMIT = 50_000;
@@ -394,9 +400,19 @@ async function settledOutcome(deps: Deps, agent: AgentRecord, s: Settled & { see
 }
 
 /** With closeWhenDone, closes an agent that finished (done, or idle after working) with a new answer.
- * Its answer is already in the outcome, and resume reopens it. A close that fails leaves it open. */
+ * Its answer is already in the outcome, and resume reopens it. A close that fails leaves it open.
+ *
+ * An agent that asked the person something in the Plannotator Inbox stays open: the reply comes back only
+ * to the Pi session that asked, and only while it runs. Its record then takes the answers it has now as
+ * the start of its next run, so a watch reports the run the reply starts, not this one again. */
 export async function closeIfDone(deps: Deps, o: Outcome, signal?: AbortSignal): Promise<Outcome> {
 	if (!o.agent.closeWhenDone || (o.status.state !== 'done' && o.status.state !== 'idle')) return o;
+	const waits = deps.inbox ? await deps.inbox(o.agent, signal).catch(() => null) : null;
+	if (waitsOnPerson(waits)) {
+		const agent: AgentRecord = { ...o.agent, answersAtPrompt: answerCountOf(deps, o.agent) };
+		saveRecord(deps, agent);
+		return { ...o, agent, keptForInbox: waits, note: [o.note, `Kept it open (closeWhenDone): it waits on the person, with ${describeWait(waits)}. The person's reply there wakes it; it closes once it finishes with nothing left to ask.`].filter(Boolean).join('\n') };
+	}
 	try { await closeAgent(deps, o.agent, signal); }
 	catch (e) { return { ...o, note: [o.note, `closeWhenDone could not close it: ${e instanceof Error ? e.message : String(e)}`].filter(Boolean).join('\n') }; }
 	return { ...o, closed: true, note: [o.note, `Closed it (closeWhenDone). resume ${o.agent.name} reopens it with its conversation.`].filter(Boolean).join('\n') };
